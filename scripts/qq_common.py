@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""qq_common.py — 公共基础：路径推导、环境配置、端口约定
+
+发布适配原则：
+  - 一切路径由本模块动态推导，任何业务文件禁止硬编码绝对路径
+  - 环境差异（QQNT 安装目录、机器人账号、端口）集中在 app_config.json，
+    不存在时自动生成默认值（QQNT 目录用注册表探测）
+  - 数据目录 ~/.agy-qq-bot/（跟随用户家目录，跨用户可用）
+"""
+
+import json
+import os
+import pathlib
+import sys
+import time
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+IS_WINDOWS = (os.name == "nt")
+IS_LINUX = sys.platform.startswith("linux")
+
+# 脚本目录（本文件所在目录），所有业务脚本与其同级
+SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
+# 数据目录（用户家目录下）
+# 数据目录：默认 ~/.agy-qq-bot；可用环境变量 QQBOT_DATA_DIR 覆盖
+DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
+    os.path.expanduser("~"), ".agy-qq-bot")
+DATA_ROOT = pathlib.Path(DATA_DIR)
+
+APP_VERSION = "0.6.0-agy"      # 发布版本号（Antigravity Web/Plugin 增强版）
+
+# 对话架构 v2 各项的默认值（agent 读、设置页展示，共用这一份；没在
+# reply_config.json 里写过的键就取这里的值）。
+# 原则：会改变「机器人表现」的选项一律是设置，不写死；默认值保持改造前的做法。
+#   - prompt_v2 / reply_v2 / reply_json 默认开：换的是做法（怎么判定、怎么输出、
+#     怎么装配提示词），不是风格；关掉任一项即回到从前。
+#   - vision_caption 默认关：后台识图会把会话里的图片发给模型服务商识别，属于
+#     第三方信息类功能——独立开关、默认关闭。
+#   - len_follow_group / proactive_mode=reason / nudge_mode=restrained / react_only
+#     默认关或为旧值：这四种是风格偏好（更短、更克制、可以不说话），要用户自己选。
+#   - direct_must_reply 默认开：只保证「被点名了会应一声」，不规定怎么说。
+ARCH_V2_DEFAULTS = {
+    "prompt_v2": True,                   # 提示词 v2：长历史窗口 + 紧凑行
+    "reply_v2": True,                    # 回复策略 v2：统一判定 + 策略层
+    "reply_json": True,                  # v2 下主调用用结构化输出（要 reply_v2 开着才生效）
+    "vision_caption": False,             # 后台识图：图到达即在后台生成一行描述（要 reply_v2）
+    "vision_caption_model": "",          # 识图模型；留空＝不指定，按模型链的顺序找能看图的模型。
+                                          # 不设内置默认值：不是所有用户都用同一家模型（2026-11-25）
+    "vision_caption_daily_cap": 600,     # 每天最多识多少条带图消息（0=不识）
+    "direct_must_reply": True,           # 直接@或回复时必须回应（模型沉默时带提示重试一次）
+    "len_follow_group": False,           # 向群友的消息长度看齐（关：长度只受「闲聊回复长度上限」约束）
+    "proactive_mode": "open",            # 主动消息风格：open=随缘找话头（从前）；reason=有具体由头才发
+    "nudge_mode": "classic",             # 追聊风格：classic=从前；restrained=只在话没说完/有新进展时
+    "react_only": False,                 # 允许只挂表情不说话（关：总是说话，表情只作点缀）
+    "hist_lines": 50,                    # v2 历史窗口行数（10-120）
+    "hist_budget_chars": 5000,           # v2 历史块字符预算，超出时丢最旧的（1000-20000）
+}
+ARCH_V2_BOOL_KEYS = ("prompt_v2", "reply_v2", "reply_json", "vision_caption",
+                     "direct_must_reply", "len_follow_group", "react_only")
+ARCH_V2_MODES = {"proactive_mode": ("open", "reason"), "nudge_mode": ("classic", "restrained")}
+ARCH_V2_RANGES = {"hist_lines": (10, 120), "hist_budget_chars": (1000, 20000)}
+
+# 表情回应（QQ 系统表情，NapCat set_msg_emoji_like 的 emoji_id）。
+# agent 教学 / daemon 执行 / 管理台勾选三方共用的全集；默认全开。
+REACT_EMOJIS = [
+    ("129", "👍 赞"), ("4", "😏 得意"), ("2", "😊 可爱"), ("5", "😭 流泪"),
+    ("8", "😴 睡"), ("63", "🍉 吃瓜"), ("74", "🐶 狗头"),
+]
+REACT_EMOJI_IDS = [e[0] for e in REACT_EMOJIS]
+# 更新默认指向主仓库（已开源，release 资产匿名可读；旧发布仓库已归档）
+DEFAULT_UPDATE_REPO = "Pigeon2333/zcode-qq-bot"
+
+APP_CONFIG_PATH = DATA_ROOT / "app_config.json"
+
+DEFAULT_CONFIG = {
+    "qqnt_dir": "",            # 空 = 自动探测注册表；探测失败由用户在设置页填写
+    "bot_qq": "",              # 机器人 QQ 号
+    "owner_qq": "",            # 主人 QQ（任务模式与私聊遥控的唯一白名单，空=禁用）
+    "task_workspace": "",      # 任务沙箱根目录（空=~/.agy-qq-bot/tasks；可指向 ZCode 工作区子目录）
+    "protocol_backend": "snowluma" if os.name != "nt" else "napcat",  # 协议框架：snowluma=VNC+SnowLuma | external_ws=通用OneBot | mock=内置Web沙盒 | napcat | llonebot
+    "onebot_ws_url": "",       # 外部 OneBot WS 地址覆盖（如 ws://127.0.0.1:3001，留空按端口拼接）
+    "onebot_media_mode": "auto",  # 媒体发送编码：auto（snowluma/远程自动用 base64://）| base64 | file
+    "snowluma_host": "127.0.0.1",  # SnowLuma / VNC 所在主机 IP（本机 Docker 填 127.0.0.1，跨机部署填服务器 IP）
+    "snowluma_ws_port": 3001,      # SnowLuma OneBot v11 WebSocket 端口
+    "snowluma_http_port": 3000,    # SnowLuma OneBot v11 HTTP 端口
+    "snowluma_webui_port": 5099,   # SnowLuma WebUI 管理面板端口
+    "snowluma_novnc_port": 6081,   # noVNC 浏览器远程桌面端口（扫码登录/滑块验证）
+    "snowluma_vnc_passwd": "",     # noVNC 远程桌面密码（首次自动生成，也可自定义）
+    "snowluma_image": "motricseven7/snowluma:latest",  # SnowLuma Docker 镜像名
+    "snowluma_container": "agy-snowluma",  # Docker 容器名
+    "snowluma_autostart_container": False, # 点「启动机器人」时是否自动 docker start/run 容器
+    "mock_ws_port": 3300,      # 内置沙盒模拟 OneBot WS 端口
+    "mock_api_port": 18000,    # 内置沙盒模拟 HTTP 控制端口
+    "llonebot_ws_port": 3002,  # LLOneBot 的 OneBot WS 服务端口（与 NapCat 的 3001 分开）
+    "llonebot_dir": "",        # LLOneBot 安装目录（空=数据目录/llonebot；切换框架不丢数据）
+    "napcat_ws_port": 3001,
+    "daemon_port": 39763,
+    "agent_admin_port": 39764,
+    "ui_port": 39765,
+    "autostart_with_windows": False,
+    "auto_power_on": False,    # 打开应用窗口后自动启动机器人组件
+    "close_action": "tray",    # tray=最小化到托盘 | exit_app=退出应用(机器人保持) | exit_all=退出并停止机器人
+    "review_time": "03:30",    # 夜间复盘触发时间（HH:MM）
+    "backup_enabled": True,    # 每日数据快照开关
+    "backup_time": "04:00",    # 备份触发时间（HH:MM）
+    "backup_dir": "",          # 备份目录（空=~/.agy-qq-bot/backups）
+    "logs_dir": "",            # 日志目录（空=~/.agy-qq-bot/logs；改动重启各组件后生效）
+    "logs_autoclean_enabled": False,  # 日志自动清理（删 N 天前的 *.log）
+    "qq_version_lock": True,  # 锁定 QQ 版本（hosts 屏蔽自动更新，保护 NapCat 兼容）
+    "napcat_mode": "qqnt",    # qqnt=跟随用户 QQ 安装 | runtime=独立运行时（分离布局，QQ 升级不影响机器人）
+    "logs_keep_days": 30,      # 日志保留天数（1-365）
+    "owner_bilibili_uid": "",  # 主人的 B 站 UID（B站插件站内私信分享目标；曾漏在白名单外导致存了读不到）
+    "backup_keep_days": 30,    # 备份保留天数（超过自动清理）
+    "backup_excluded": [],     # 备份范围排除的组名（见 BACKUP_GROUPS；默认空=全备）
+    "backup_keep_copies": 30,  # 每个备份保留份数（超过自动清理最旧的）
+    "evolved_max_notes": 30,   # 自进化观察每人设保留上限（30-300；只影响存档）
+    "evolved_inject_notes": 12,  # 自进化注入提示词条数（4-40；直接影响每条回复 token）
+    "evolve_feedback_enabled": False,  # 用聊天反馈筛选自进化观察（默认关=行为同从前；开着时新观察先候选、攒够正反馈才生效）
+    "evolved_active_max": 20,  # 生效（active）观察条数封顶（20-100；超出按反馈分退回候选，开关开着时由每日归纳执行）
+    "timezone": "Asia/Shanghai",  # 机器人时区（IANA 名，影响 AI 感知的时间）
+    "device_ctrl_enabled": False,  # 设备操控（高危，默认关）
+    "device_ctrl_2fa": True,       # 设备操控动态授权码（每次需验证；旧开关，新开关 owner_auth_code_enabled 没设过时跟随它）
+    "owner_auth_code_enabled": None,  # 危险操作是否需要授权码（设备操控的危险动作，以及工具循环里的 danger 级动作）；None＝跟随旧的 device_ctrl_2fa，用户没设过时行为不变
+    "device_ctrl_protected_dirs": [],  # 额外保护目录（不可搜索/发送）
+    "device_ctrl_actions": False,  # 动作执行（打开/关闭程序等真操作；独立高危开关，默认关）
+    "device_ctrl_open_allow_exe": False,  # 「打开」动作允许启动程序和脚本（默认只开文档/媒体/文件夹/网页）
+    "sched_pause_enabled": False,  # 定时暂停（时段内停止一切回复+零消耗）
+    "sched_pause_start": "23:00",  # 暂停开始时间
+    "sched_pause_end": "07:00",    # 暂停结束时间（支持跨午夜）
+    "agent_workers": 1,        # 同时处理的会话数（1-8；1=逐个处理，与从前一致）
+    "watchdog_enabled": True,      # NapCat 活性看门狗（半死连接检测）
+    "watchdog_mode": "auto",       # auto=自动恢复（重连+重启 NapCat）| alert=仅告警
+    "watchdog_interval": 120,      # 探测间隔秒（60-600）
+    "qq_status_auto": False,       # 自动设置 QQ 在线状态（上线→在线；手动停止前→离开）
+    "bot_name_enabled": False,     # 固定自称（开=覆盖所有人设卡的名字）
+    "bot_name_value": "智谱娘",
+    "owner_name_enabled": False,   # 固定主人称呼（开=覆盖人设里对主人的叫法）
+    "owner_name_value": "主人",
+    "user_blacklist": [],         # 用户黑名单：命中的 QQ 号无论群聊/私聊/@/关键词/戳一戳一律不响应
+    "weather_city": "",           # 机器人所在地（城市名；主动消息感知当地天气，空=不感知）
+    "api_proxy": "",               # API 出站代理（http://host:port；供 OpenAI/Grok/Gemini 等境外供应商用）
+    "allow_local_api": True,       # 允许模型/生图/TTS 连接本机或内网 OpenAI 兼容网关（Ollama/vLLM/OneAPI/本地反代）
+    "image_provider": "auto",      # 生图渠道：auto=自动（Google AI Studio → OpenAI → 智谱）| aistudio | openai | zhipu | custom
+    "image_model": "",             # 生图模型覆盖（留空按渠道默认：gemini-nano-banana-2.1 / gpt-image-1 / cogview-3-flash）
+    "image_base_url": "",          # 自定义 OpenAI 兼容生图 Base URL（留空复用模型管理中的对应供应商端点）
+    "image_api_key": "",           # 独立生图 API Key（留空自动复用模型管理中已配置的对应供应商 Key）
+    "search_provider": "auto",     # 联网搜索渠道：auto=自动（Google Search Grounding → 智谱搜索 → 必应免费）| aistudio | zhipu | bing
+    "zcode_bridge_enabled": True,  # Antigravity 联动总开关（兼容原 zcode_* 字段名）
+    "zcode_handoff_enabled": True,     # 任务转交（转交Antigravity/ZCode 指令 + 收件箱 + ConversationService）
+    "zcode_return_enabled": True,      # 收件箱任务完成后自动回传 QQ
+    "zcode_notify_enabled": True,      # 允许 ZCode 侧（MCP qq_notify）向主人 QQ 发通知
+    "zcode_reports_enabled": False,    # 每日复盘报告写入 ZCode 工作区 BOT_REPORTS/
+    "zcode_sticker_enabled": False,    # 表情包生产线（MCP qq_sticker_add 一键入库）
+    "zcode_watch_enabled": False,      # ZCode 进程监控（退出/重启时 QQ 提醒）
+    "zcode_cron_enabled": False,       # 定时 ZCode 任务（定时 HH:MM zcode 任务）
+    "zcode_context_enabled": False,    # 主动消息感知主人在 ZCode 的近期项目（默认关，隐私）
+    "ui_allow_sandbox_cors": True,     # 允许 ZCode 侧栏插件面板调用管理台接口（沙箱来源跨域，默认开；跨域仍只放行沙箱来源）
+    "update_check": True,          # 启动时检查 GitHub Release 新版本（只查一次，不自动装）
+    "update_repo": DEFAULT_UPDATE_REPO,  # 更新源仓库 owner/name（可改成自己的 fork/镜像）
+    "update_token": "",            # 私有仓库读取 Release 用的 GitHub Token（留空=公开仓库匿名读）
+    "update_mirror": "auto",       # 下载加速：auto=直连失败自动换镜像 | off=只直连 | 自定义前缀
+    "update_skip_version": "",     # 用户选择跳过的版本号（如 0.1.2）
+}
+
+# 备份/恢复统一文件清单（basename 冲突无；子目录文件扁平存放）
+# 备份范围分组（UI 勾选用）。critical=True 的组取消勾选时 UI 弹强提醒
+# 二次确认；group 键存 app_config.backup_excluded（被取消的组名列表）。
+BACKUP_GROUPS = [
+    {"group": "persona", "label": "人设与风格", "critical": True,
+     "desc": "人设合集（含每人设风格卡）、通用风格卡、分对象人设路由、自进化"
+             "观察——机器人的「性格」本体，重建成本最高（长期积累），强烈建议备份",
+     "files": ["personas/collection.json", "styles/current_style.md",
+               "styles/evolved.json", "persona_routes.json"]},
+    {"group": "memory", "label": "长期记忆", "critical": True,
+     "desc": "机器人对群友/好友的记忆流水（谁说过什么、喜好等）——纯积累型"
+             "数据，丢了无法再生，强烈建议备份",
+     "files": ["memory_stream.jsonl"]},
+    {"group": "config", "label": "行为与开关配置", "critical": False,
+     "desc": "回复模式/白名单/私聊/模型链/应用设置等——丢了可手动重配",
+     "files": ["group_reply_modes.json", "reply_config.json",
+               "private_config.json", "group_whitelist.json",
+               "model_chain.json", "model_routes.json", "app_config.json"]},
+    {"group": "voice", "label": "语音音色", "critical": False,
+     "desc": "克隆音色（索引+参考音频本体）、微调模型索引——音频本体很小"
+             "（约 1MB）会一起备；微调模型文件太大只备索引，丢了需重新导入",
+     "files": ["gsv_voices.json", "gsv_ft_models.json", "gsv_voices"]},
+    {"group": "plugins", "label": "插件与导入数据", "critical": False,
+     "desc": "插件启停/设置状态、各插件的私有数据（热点配置与历史、风格学习"
+             "的样本与记录）、聊天导入库——丢了插件数据清零、导入需重来",
+     "files": ["plugins_state.json", "plugins_data", "chat_import"]},
+    {"group": "misc", "label": "表情/成员画像/日报", "critical": False,
+     "desc": "表情包索引（图片本体体积原因不备）、成员画像、每日复盘日报、"
+             "设备操控流程、定时任务、用量流水——丢了影响小或可再生",
+     "files": ["stickers.json", "member_profiles.json", "daily_summaries",
+               "device_ctrl_flow.json", "cron_tasks.json",
+               "proactive_state.json", "usage_log.jsonl", ".last_review_pos"]},
+]
+
+# 展平的完整清单（执行侧用：按 excluded 组过滤）
+BACKUP_FILES = [f for g in BACKUP_GROUPS for f in g["files"]]
+
+
+def backup_files_for(app_cfg):
+    """按用户勾选返回实际备份文件清单。
+    app_cfg.backup_excluded = 被取消勾选的组名列表（默认空=全备）。"""
+    try:
+        excluded = set(str(x) for x in (app_cfg or {}).get("backup_excluded") or [])
+    except Exception:
+        excluded = set()
+    return [f for g in BACKUP_GROUPS if g["group"] not in excluded
+            for f in g["files"]]
+
+# 密钥类（api_keys.json / zhipu_api_key / token / ws_token）刻意不备份：备份目录
+# 可能被用户指向网盘同步盘，避免明文密钥外泄。
+
+# 多供应商注册表（chat/completions 均为 OpenAI 兼容）
+# custom 供应商的 base 由 Key 条目自带 base_url。
+# 注：openai/grok/gemini 国内直连不可达，需在设置里配 API 代理。
+API_PROVIDERS = {
+    "aistudio": {"label": "Google AI Studio（原生 Gemini API）",
+                 "base": "https://generativelanguage.googleapis.com",
+                 "path": "/v1beta/interactions", "native_gemini": True},
+    "gemini": {"label": "Google AI Studio（OpenAI 兼容格式）",
+               "base": "https://generativelanguage.googleapis.com",
+               "path": "/v1beta/openai/chat/completions"},
+    "openai": {"label": "OpenAI", "base": "https://api.openai.com",
+               "path": "/v1/chat/completions"},
+    "deepseek": {"label": "DeepSeek", "base": "https://api.deepseek.com",
+                 "path": "/v1/chat/completions"},
+    "siliconflow": {"label": "硅基流动 SiliconFlow", "base": "https://api.siliconflow.cn",
+                    "path": "/v1/chat/completions"},
+    "openrouter": {"label": "OpenRouter", "base": "https://openrouter.ai/api",
+                   "path": "/v1/chat/completions"},
+    "zhipu": {"label": "智谱 BigModel", "base": "https://open.bigmodel.cn",
+              "path": "/api/paas/v4/chat/completions"},
+    "kimi": {"label": "Kimi 月之暗面", "base": "https://api.moonshot.cn",
+             "path": "/v1/chat/completions"},
+    "grok": {"label": "xAI Grok", "base": "https://api.x.ai",
+             "path": "/v1/chat/completions"},
+    "opencode": {"label": "OpenCode（Go / Go Plus / Go Teams）",
+                 "base": "https://opencode.ai/inference/go",
+                 "path": "/v1/chat/completions", "session_header": True},
+    "commandcode": {"label": "CommandCode",
+                    "base": "https://api.commandcode.ai/provider/v1",
+                    "path": "/chat/completions"},
+}
+
+DEPRECATED_GEMINI_PREFIXES = ("gemini-2.5-", "gemini-2.0-", "gemini-1.5-")
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+
+
+def normalize_gemini_model(model):
+    """按最新 Gemini API 规范将已弃用的 1.5/2.0/2.5 模型自动升级为 gemini-4-hydrogen。"""
+    m = str(model or "").strip()
+    if m.startswith("models/"):
+        m_bare = m[len("models/"):]
+    else:
+        m_bare = m
+    low = m_bare.lower()
+    if any(low.startswith(p) for p in DEPRECATED_GEMINI_PREFIXES):
+        return DEFAULT_GEMINI_MODEL
+    return m_bare or DEFAULT_GEMINI_MODEL
+
+
+def api_host_check(host, allow_local=None):
+    """API 主机安全校验（带细节）：返回 (ok, reason, ip, err)。
+    当 allow_local=True（默认读取 app_config.allow_local_api）时，放行 localhost /
+    127.0.0.1 / 局域网私网地址，方便接入本地 Ollama / vLLM / OneAPI / CLIProxyAPI 网关。
+    网页抓取（qq_webfetch）等非受信外部 URL 仍传 allow_local=False 严格拦截内网。"""
+    import ipaddress
+    import socket
+    if allow_local is None:
+        try:
+            allow_local = bool(load_app_config().get("allow_local_api", True))
+        except Exception:
+            allow_local = True
+    h = str(host or "").strip().rstrip(".")
+    if not h:
+        return False, "bad_host", None, ""
+    if h.lower() == "localhost" or h.endswith(".local"):
+        if allow_local:
+            return True, "", "127.0.0.1", ""
+        return False, "bad_host", None, ""
+    try:
+        ip_str = socket.gethostbyname(h)
+    except OSError as e:
+        return False, "dns_failed", None, str(e)
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False, "dns_failed", None, "解析结果不是合法 IP：%s" % ip_str
+    if allow_local and (addr.is_loopback or addr.is_private):
+        return True, "", ip_str, ""
+    for attr in ("loopback", "private", "reserved", "link_local",
+                 "multicast", "unspecified"):
+        if getattr(addr, "is_" + attr):
+            return False, attr, ip_str, ""
+    return True, "", ip_str, ""
+
+
+def safe_api_host(host, allow_local=None):
+    """API 主机安全校验。"""
+    ok, _reason, _ip, _err = api_host_check(host, allow_local=allow_local)
+    return ok
+
+
+def provider_endpoint(provider, base_url=""):
+    """供应商 → (base, path)。custom 必须给 base_url；未知供应商回落智谱。
+    base_url 常见误填（2026-11-19 用户踩坑）：把「模型列表」或「完整
+    chat/completions 地址」贴进来 —— 统一纠偏：先去掉结尾的
+    /v1/models 与 /(v1/)chat/completions；再视供应商决定是否剥裸 /v1：
+    内置供应商的 path 若已自带版本段（commandcode 的 /chat/completions 前面
+    已有 /v1 在 base 里），不剥；否则剥（多数 OpenAI 兼容端点 base 到域名根）。"""
+    key = str(provider or "zhipu").lower()
+    p = API_PROVIDERS.get(key)
+    b = str(base_url or "").strip().rstrip("/")
+    # 先只剥尾部的具体资源段（models / chat-completions），保留其前的版本段，
+    # 交给后面的版本段判定——否则 commandcode 的 /provider/v1 会被连带剥掉。
+    for _suf in ("/models", "/chat/completions", "/completions"):
+        if b.endswith(_suf):
+            b = b[:-len(_suf)].rstrip("/")
+            break
+    # 裸 /v1 只在「内置供应商且其规范 base 不含版本段」时才剥——内置 path
+    # 通常已含 /v1（如 kimi 的 /v1/chat/completions）。custom 一律保留用户的
+    # /v1：OpenAI SDK 惯例 base_url 就带 /v1，剥掉会 404。
+    if p and b.endswith("/v1"):
+        base_has_ver = "/v1" in (p.get("base") or "")
+        if not base_has_ver:
+            b = b[:-len("/v1")].rstrip("/")
+    if p:
+        # 用户自定义 base 覆盖内置（例如 opencode/commandcode 走自建反代）
+        return (b or p["base"]), p["path"]
+    if b:
+        return b, "/chat/completions"
+    return API_PROVIDERS["zhipu"]["base"], API_PROVIDERS["zhipu"]["path"]
+
+
+def provider_needs_session(provider):
+    """该供应商是否需要 x-opencode-session 头（opencode 系要求稳定会话 ID）。"""
+    p = API_PROVIDERS.get(str(provider or "").lower()) or {}
+    return bool(p.get("session_header"))
+
+
+def agy_installed():
+    """检测本机是否处于或安装了 Google Antigravity 环境。"""
+    if os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return True
+    try:
+        markers = [
+            os.path.join(os.path.expanduser("~"), ".gemini", "antigravity"),
+            os.path.join(os.path.expanduser("~"), ".gemini", "config"),
+        ]
+        return any(os.path.isdir(m) for m in markers)
+    except OSError:
+        return False
+
+
+def zcode_installed():
+    """检测本机是否安装 Antigravity 或 ZCode（向后兼容旧调用处）。"""
+    if agy_installed():
+        return True
+    try:
+        markers = [
+            os.path.join(os.path.expanduser("~"), ".zcode"),
+            r"D:\Program Files\ZCode\resources",
+            r"C:\Program Files\ZCode\resources",
+        ]
+        return any(os.path.isdir(m) for m in markers)
+    except OSError:
+        return False
+
+
+def detect_qqnt_dir():
+    """从注册表或 Linux 标准安装位置探测 QQNT 目录。"""
+    if winreg is None:
+        for cand in ("/opt/QQ", "/usr/share/qq"):
+            if os.path.isdir(cand):
+                return cand
+        return ""
+    for root in ("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ",
+                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ"):
+        try:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root)
+            try:
+                uninstall, _ = winreg.QueryValueEx(key, "UninstallString")
+            finally:
+                winreg.CloseKey(key)
+        except OSError:
+            continue
+        qq_dir = os.path.dirname(os.path.abspath(uninstall.strip('"')))
+        if os.path.isfile(os.path.join(qq_dir, "QQ.exe")):
+            return qq_dir
+    return ""
+
+
+_LEGACY_UPDATE_REPO = "Pigeon2333/zcode-qq-bot-release"  # 已归档的旧发布仓库
+
+
+def logs_dir():
+    """日志目录（app_config.logs_dir 覆盖；默认 DATA_DIR/logs）。
+    返回 str；调用方按需 mkdir。改动后需重启各组件生效（重定向句柄在启动时打开）。"""
+    try:
+        p = str(load_app_config().get("logs_dir") or "").strip()
+    except Exception:
+        p = ""
+    return p or os.path.join(DATA_DIR, "logs")
+
+
+def load_app_config():
+    """读 app_config.json；不存在或格式异常时返回默认值（不回写，写由显式保存触发）。"""
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        data = json.loads(APP_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if isinstance(data, dict):
+        for k in DEFAULT_CONFIG:
+            if k in data:
+                cfg[k] = data[k]
+    # 一次性迁移：旧发布仓库已归档，指向它的更新源改回主仓库
+    # （用户手动改成其它 fork/镜像的不受影响）
+    if cfg.get("update_repo") == _LEGACY_UPDATE_REPO:
+        cfg["update_repo"] = DEFAULT_UPDATE_REPO
+    return cfg
+
+
+def save_app_config(cfg):
+    """写 app_config.json（仅数据目录内；pathlib 常量路径）。
+
+    Windows 下 os.replace 需要目标文件没有其他进程持有句柄——agent/daemon
+    高频读取本文件时原子替换会偶发 WinError 5。策略：
+    ① 最多重试 6 次 os.replace（每次间隔递增）；② 仍失败则退化为就地写入。
+    """
+    merged = load_app_config()
+    for k in DEFAULT_CONFIG:
+        if k in cfg:
+            merged[k] = cfg[k]
+    text = json.dumps(merged, ensure_ascii=False, indent=2)
+    tmp = DATA_ROOT / "app_config.json.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    last = None
+    for attempt in range(6):
+        try:
+            os.replace(str(tmp), str(APP_CONFIG_PATH))
+            return merged
+        except PermissionError as e:
+            last = e
+            time.sleep(0.08 * (attempt + 1))
+    # 兜底：就地覆盖（放弃原子性，保证保存成功）；失败才向上抛
+    try:
+        APP_CONFIG_PATH.write_text(text, encoding="utf-8")
+        os.remove(str(tmp)) if tmp.exists() else None
+        return merged
+    except OSError:
+        raise last if last else OSError("保存 app_config 失败")
+
+
+def qqnt_dir_resolved(cfg=None):
+    """返回机器人实际使用的 QQNT 目录：
+    napcat_mode=runtime（独立运行时）且运行时就绪 → 数据目录 napcat-runtime/；
+    否则配置 qqnt_dir 优先，注册表探测兜底。"""
+    cfg = cfg or load_app_config()
+    if str(cfg.get("napcat_mode") or "") == "runtime":
+        rt = os.path.join(DATA_DIR, "napcat-runtime")
+        if os.path.isfile(os.path.join(rt, "QQ.exe")):
+            return rt
+        # 运行时未就绪时回落到常规目录（启动预检会引导安装）
+    d = str(cfg.get("qqnt_dir") or "").strip()
+    if d and os.path.isfile(os.path.join(d, "QQ.exe")):
+        return d
+    return detect_qqnt_dir()
+
+
+def qq_current_version(qqnt=None):
+    """QQ 当前实际运行版本：versions 布局读 config.json 的 curVersion；
+    老式根目录布局返回 "legacy"。探测失败返回 ""。"""
+    qqnt = qqnt or qqnt_dir_resolved()
+    if not qqnt:
+        return ""
+    vcfg = os.path.join(qqnt, "versions", "config.json")
+    try:
+        with open(vcfg, "r", encoding="utf-8") as f:
+            cur = str(json.loads(f.read()).get("curVersion") or "")
+        return cur or "legacy"
+    except (OSError, ValueError):
+        # 无 versions 目录 = 老式根目录布局（QQ 程序直接在根目录）
+        return "legacy" if os.path.isfile(os.path.join(qqnt, "QQNT.dll")) or \
+            os.path.isdir(os.path.join(qqnt, "resources")) else ""
+
+
+# ---------------- 高峰降耗（econ）：daemon 与 agent 共用的生效判定 ----------------
+
+def _hhmm_to_min(s, default):
+    try:
+        h, m = str(s).strip().split(":")
+        v = int(h) * 60 + int(m)
+        return v if 0 <= v < 24 * 60 else default
+    except (ValueError, AttributeError):
+        return default
+
+
+def econ_active(cfg):
+    """高峰降耗此刻是否生效（reply_config 的 econ_* 字段）。
+    econ_enabled 总开关关闭 → 不生效；econ_manual=true 立即开启（不限时）；
+    否则按时间表：econ_days 命中当天（0=周一…6=周日，空=每天）+ start<=now<end（支持跨午夜）。
+    兼容旧字段：econ_mode_override="on" / econ_workdays_only。异常一律 False。"""
+    try:
+        if not cfg.get("econ_enabled"):
+            return False
+        if cfg.get("econ_manual"):
+            return True
+        if str(cfg.get("econ_mode_override") or "") == "on":  # 旧三态兼容
+            return True
+        lt = time.localtime()
+        days = cfg.get("econ_days")
+        if isinstance(days, list) and days:
+            try:
+                allowed = [int(d) for d in days]
+            except (TypeError, ValueError):
+                allowed = []
+            if allowed and lt.tm_wday not in allowed:
+                return False
+        elif days is None and cfg.get("econ_workdays_only", True) and lt.tm_wday >= 5:
+            return False  # 旧仅工作日开关兼容
+        cur = lt.tm_hour * 60 + lt.tm_min
+        s = _hhmm_to_min(cfg.get("econ_start", "14:00"), 14 * 60)
+        e = _hhmm_to_min(cfg.get("econ_end", "18:00"), 18 * 60)
+        if s <= e:
+            return s <= cur < e
+        return cur >= s or cur < e  # 跨午夜时段（如 22:00-06:00）
+    except Exception:
+        return False
+
+
+def tz_now_info():
+    """按配置时区返回结构化当前时间（agent 注入 system prompt 用）。
+    时区名无效时回退系统本地时间。
+    时段划分按中文习惯（2026-11-20 修复：凌晨 0 点曾落进「上午」分支——
+    主动消息在 00:44 说「大家中午好」的根因）：
+    凌晨 0-5 / 早上 6-8 / 上午 9-11 / 中午 12-13 / 下午 14-17 / 晚上 18-23。"""
+    import zoneinfo
+    tz_name = str(load_app_config().get("timezone") or "Asia/Shanghai").strip()
+    try:
+        tz = zoneinfo.ZoneInfo(tz_name)
+    except (ValueError, KeyError, OSError):
+        tz = None
+    import datetime
+    now = datetime.datetime.now(tz) if tz else datetime.datetime.now()
+    wd = ["一", "二", "三", "四", "五", "六", "日"][now.weekday()]
+    h = now.hour
+    if h < 6:
+        ampm = "凌晨"
+    elif h < 9:
+        ampm = "早上"
+    elif h < 12:
+        ampm = "上午"
+    elif h < 14:
+        ampm = "中午"
+    elif h < 18:
+        ampm = "下午"
+    else:
+        ampm = "晚上"
+    h12 = h if 1 <= h <= 12 else (h - 12 if h > 12 else 12)
+    return {
+        "iso": now.strftime("%Y-%m-%d"),
+        "weekday": "周%s" % wd,
+        "clock24": now.strftime("%H:%M"),
+        "clock12": "%s%d:%02d" % (ampm, h12, now.minute),
+        "hour": h,
+        "period": ampm,
+        "tz": tz_name,
+    }
+
+
+def gen_auth_code():
+    """生成 6 位数字动态授权码（设备操控用）。"""
+    import secrets
+    return str(secrets.randbelow(900000) + 100000)

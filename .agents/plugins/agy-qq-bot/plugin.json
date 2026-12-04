@@ -1,0 +1,12 @@
+{
+  "name": "agy-qq-bot",
+  "displayName": "AGY QQ Bot",
+  "version": "0.6.0",
+  "description": "Autonomous AI QQ Bot & Web Console with native Google AI Studio (Gemini 4 / Nano Banana / TTS / Search) and OpenAI API compatibility, long-term memory, personas, and Antigravity MCP bridge.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "打开 QQ 机器人控制台并查看当前运行状态",
+    "检查 QQ 机器人收件箱里有没有主人转交的待办任务",
+    "切换 QQ 机器人人设并在沙盒里注入一条测试消息"
+  ]
+}

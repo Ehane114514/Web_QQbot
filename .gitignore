@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+*.log.old
+.env
+.DS_Store
+token
+ui_token
+ws_token
+api_keys.json
+zhipu_api_key
+llob.zip
+snowluma/

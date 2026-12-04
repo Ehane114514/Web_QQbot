@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "bot": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/../../../scripts/qq_mcp_server.py"
+      ]
+    }
+  }
+}

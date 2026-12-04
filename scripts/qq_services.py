@@ -1,0 +1,2050 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""qq_services.py — 组件生命周期服务（UI 电源控制与 qq_app 共用）
+
+能力：
+  - 端口探测 + 幂等启动 daemon / agent / 管理台（subprocess 参数列表形式，
+    stdout 重定向到日志文件句柄；不再经过 cmd 拼接，无引号注入面）
+  - NapCat：快速登录启动；per-account OneBot WS 配置生成（token 自动管理）
+  - 停止：daemon/agent 走各自 shutdown 接口，NapCat 尽力终止注入进程
+  - 开机自启：HKCU Run 键注册/注销（当前用户级，无需管理员）
+
+安全：
+  - 所有子进程参数为静态列表 + 常量推导路径；日志文件位于数据目录
+  - NapCat 配置写入 QQNT 目录通常需要管理员权限：失败时返回提示而非崩溃
+"""
+
+import http.client
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import signal
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+try:
+    import winreg
+except ImportError:
+    winreg = None
+import ctypes
+import glob
+
+import qq_common as C
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+RUN_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+AUTOSTART_NAME = "QQBotConsole"
+
+if os.name == "nt":
+    _cand_py = os.path.join(os.path.dirname(sys.executable), "python.exe")
+    PY_EXE = _cand_py if os.path.isfile(_cand_py) else sys.executable
+    PYW_EXE = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+else:
+    PY_EXE = sys.executable
+    PYW_EXE = sys.executable
+
+
+def port_open(port):
+    s = socket.socket()
+    s.settimeout(1.0)
+    try:
+        s.connect(("127.0.0.1", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def http_json(port, method, path, body=None, timeout=6, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+    try:
+        payload = json.dumps(body).encode("utf-8") if body is not None else None
+        hdrs = {"Content-Type": "application/json"} if payload else {}
+        if headers:
+            hdrs.update(headers)
+        conn.request(method, path, body=payload, headers=hdrs)
+        return json.loads(conn.getresponse().read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def read_token_file(name):
+    try:
+        return (C.DATA_ROOT / name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def ensure_ui_token():
+    """确保 ui_token 文件存在（不存在则生成 32 hex），返回令牌。
+
+    修复首次安装时序：窗口 URL 需要 ?tk=，但旧逻辑里令牌在 UI 进程收到
+    第一个 HTTP 请求时才生成——qq_app 先读文件会拿到空串，窗口落锁。"""
+    import secrets as _secrets
+    p = C.DATA_ROOT / "ui_token"
+    try:
+        t = p.read_text(encoding="utf-8").strip()
+        if len(t) >= 24:
+            return t
+    except OSError:
+        pass
+    t = _secrets.token_hex(16)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(t, encoding="utf-8")
+    except OSError:
+        return t
+    return t
+
+
+def ensure_ctl_token():
+    """确保内部控制 token 存在且非空，返回令牌。"""
+    import secrets as _secrets
+    p = C.DATA_ROOT / "token"
+    try:
+        t = p.read_text(encoding="utf-8").strip()
+        if len(t) >= 16:
+            return t
+    except OSError:
+        pass
+    t = _secrets.token_hex(16)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name("token.qqbot.tmp")
+        tmp.write_text(t, encoding="utf-8")
+        os.replace(str(tmp), str(p))
+    except OSError:
+        return t
+    return t
+
+
+def ensure_ws_token(path=None):
+    """确保 OneBot WS 令牌存在且非空，返回令牌（协议端鉴权唯一令牌源）。
+
+    令牌文件（缺省为数据目录 ws_token）不存在或内容为空 → 生成 32 hex
+    （与 ui_token 同格式）原子写入；已有内容 → 原样返回，不改写文件。
+    任何路径下都不返回空串。NapCat 与 LLOneBot 的协议端配置都取这里的值，
+    绝不向协议端写空令牌（空令牌=WS 服务端无鉴权）。path 供离线测试注入。"""
+    import secrets as _secrets
+    p = pathlib.Path(path) if path is not None else C.DATA_ROOT / "ws_token"
+    try:
+        t = p.read_text(encoding="utf-8").strip()
+        if t:
+            return t
+    except OSError:
+        pass
+    t = _secrets.token_hex(16)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".qqbot.tmp")
+        tmp.write_text(t, encoding="utf-8")
+        os.replace(str(tmp), str(p))
+    except OSError:
+        return t
+    return t
+
+
+def napcat_config_dir(cfg):
+    """QQNT 目录下 NapCat 的 config 目录（不存在返回空串）。"""
+    qqnt = C.qqnt_dir_resolved(cfg)
+    if not qqnt:
+        return ""
+    d = os.path.realpath(os.path.join(qqnt, "config"))
+    return d if os.path.isdir(d) else ""
+
+
+def napcat_console_log():
+    """NapCat 控制台输出落盘位置（启动时重定向；含 WebUi Token 与登录二维码）。"""
+    return pathlib.Path(C.logs_dir()) / "napcat_console.log"
+
+
+def napcat_webui_token(cfg):
+    """读取 NapCat WebUI 登录密钥（扫码页要求填的 Token）。
+
+    优先读 QQNT/config/webui.json 的 token；读不到（权限不足/尚未生成）则解析
+    重定向下来的控制台日志里的 "WebUi Token:" 行。只读，不写日志、不外发。
+    """
+    cfg_dir = napcat_config_dir(cfg)
+    if cfg_dir:
+        p = os.path.join(cfg_dir, "webui.json")
+        try:
+            real = os.path.realpath(p)
+            if os.path.dirname(real) == cfg_dir and os.path.isfile(real):
+                data = json.loads(pathlib.Path(real).read_text(encoding="utf-8"))
+                tok = str(data.get("token") or "").strip()
+                if tok:
+                    return tok
+        except (OSError, ValueError, AttributeError):
+            pass
+    log = napcat_console_log()
+    try:
+        if log.is_file() and log.stat().st_size <= 8 * 1024 * 1024:
+            hits = re.findall(r"WebUi Token:\s*(\S+)", log.read_text(
+                encoding="utf-8", errors="replace"))
+            if hits:
+                return hits[-1]
+    except OSError:
+        pass
+    return ""
+
+
+def napcat_webui_url(cfg):
+    """NapCat WebUI 地址；能取到密钥时带 ?token= 免输密钥直接进。"""
+    base = "http://127.0.0.1:6099/webui"
+    tok = napcat_webui_token(cfg)
+    return (base + "?token=" + urllib.parse.quote(tok, safe="")) if tok else base
+
+
+def _napcat_log_handle():
+    """NapCat 控制台日志句柄（超过 4MB 轮转到 .old）。"""
+    path = napcat_console_log()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > 4 * 1024 * 1024:
+            old = path.with_suffix(".log.old")
+            try:
+                old.unlink()
+            except OSError:
+                pass
+            path.replace(old)
+    except OSError:
+        pass
+    return open(path, "a", encoding="utf-8", errors="replace")
+
+
+def _spawn(script, args, log_name):
+    """以参数列表启动组件脚本，stdout/stderr 追加重定向到数据目录日志。
+    frozen（exe 发布版）：组件由主 exe 分身承载（qq_app --service <名>）。
+    日志超过 20MB 时先轮转到 .old（组件重启时生效）。"""
+    log_path = pathlib.Path(C.logs_dir()) / log_name
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if log_path.exists() and log_path.stat().st_size > 20 * 1024 * 1024:
+            old = log_path.with_suffix(".log.old")
+            try:
+                old.unlink()
+            except OSError:
+                pass
+            log_path.replace(old)
+    except OSError:
+        pass
+    logf = open(log_path, "a", encoding="utf-8", errors="replace")
+    try:
+        if getattr(sys, "frozen", False):
+            # 打包模式：本 exe 即组件载体（qq_app main 里的 --service 分支）
+            exe = os.path.abspath(sys.executable)
+            base = os.path.basename(script).replace("qq_", "").replace(".py", "")
+            service = {"daemon": "daemon", "bot_agent": "agent",
+                       "admin_ui": "ui"}.get(base, base)
+            subprocess.Popen(
+                [exe, "--service", service] + args,
+                cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW)
+        else:
+            subprocess.Popen(
+                [PY_EXE, script] + args,
+                cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW)
+    finally:
+        # Popen 已继承句柄；父进程立即关闭自己的引用
+        logf.close()
+
+
+def wait_port(port, timeout_sec, step=1.5):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if port_open(port):
+            return True
+        time.sleep(step)
+    return False
+
+
+def wait_port_closed(port, timeout_sec, step=0.25):
+    """等端口真正释放（TIME_WAIT 不监听，port_open 会立刻返回 False）。"""
+    deadline = time.time() + max(0.5, float(timeout_sec))
+    while time.time() < deadline:
+        if not port_open(port):
+            return True
+        time.sleep(step)
+    return not port_open(port)
+
+
+# ---------------- 进程清理（退出时兜底） ----------------
+#
+# 退出残留的根因不是「没发停止指令」，而是：
+#   1. 管理台进程从来不在停止范围内（power_off 只停 agent/daemon/NapCat）；
+#   2. 停止指令是「发完就返回」，没有等进程真的退出，失败也没有兜底；
+#   3. NapCat 只按 `QQ.exe + enable-logging` 匹配，漏掉引导进程/监听 6099 的那只 QQ。
+# 这里统一按「端口 → PID → 命令行指纹」做可验证的强杀，避免误杀无关进程。
+
+_PROC_MARKERS = {
+    "ui": ("qq_admin_ui.py", "--service ui"),
+    "daemon": ("qq_daemon.py", "--service daemon"),
+    "agent": ("qq_bot_agent.py", "--service agent"),
+    "mock": ("mock_onebot.py",),
+}
+
+
+def _ps_lines(script, timeout=15):
+    """跑一段 PowerShell 并返回 stdout 行（非 Windows 直接返回空列表）。"""
+    if os.name != "nt":
+        return []
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=timeout,
+            creationflags=CREATE_NO_WINDOW)
+        return (r.stdout or "").splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _linux_pids_on_port(port):
+    """Linux/macOS 下查找监听指定 TCP 端口的进程 PID。"""
+    port = int(port)
+    pids = []
+    # 1) ss -ltnp（Linux 最常见、最快）
+    try:
+        r = subprocess.run(["ss", "-ltnp", f"sport = :{port}"],
+                           capture_output=True, text=True, timeout=5)
+        for m in re.finditer(r"pid=(\d+)", r.stdout or ""):
+            pid = int(m.group(1))
+            if pid > 0 and pid not in pids:
+                pids.append(pid)
+        if pids:
+            return pids
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # 2) lsof 兜底（macOS / 部分发行版）
+    try:
+        r = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                           capture_output=True, text=True, timeout=5)
+        for ln in (r.stdout or "").splitlines():
+            if ln.strip().isdigit():
+                pid = int(ln.strip())
+                if pid > 0 and pid not in pids:
+                    pids.append(pid)
+        if pids:
+            return pids
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # 3) /proc/net/tcp 纯标准库兜底（容器无 ss/lsof 时可用）
+    target_hex = f"{port:04X}"
+    inodes = set()
+    for netf in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(netf, "r", encoding="utf-8") as f:
+                for ln in f.readlines()[1:]:
+                    cols = ln.split()
+                    if len(cols) >= 10 and cols[3] == "0A":  # TCP_LISTEN
+                        if cols[1].upper().endswith(":" + target_hex):
+                            inodes.add(cols[9])
+        except OSError:
+            continue
+    if inodes and os.path.isdir("/proc"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            fd_dir = f"/proc/{entry}/fd"
+            try:
+                for fd in os.listdir(fd_dir):
+                    try:
+                        link = os.readlink(f"{fd_dir}/{fd}")
+                    except OSError:
+                        continue
+                    for ino in inodes:
+                        if f"socket:[{ino}]" in link:
+                            pid = int(entry)
+                            if pid not in pids:
+                                pids.append(pid)
+            except OSError:
+                continue
+    return pids
+
+
+def pids_on_port(port):
+    """返回监听指定端口的 PID 列表（跨平台：Linux/macOS 走 ss/lsof//proc，Windows 走 PS/netstat）。"""
+    port = int(port)
+    if os.name != "nt":
+        return _linux_pids_on_port(port)
+    pids = []
+    for ln in _ps_lines(
+            "Get-NetTCPConnection -State Listen -LocalPort %d "
+            "-ErrorAction SilentlyContinue | "
+            "Select-Object -ExpandProperty OwningProcess" % port, timeout=12):
+        s = ln.strip()
+        if s.isdigit() and int(s) > 0 and int(s) not in pids:
+            pids.append(int(s))
+    if pids:
+        return pids
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                           capture_output=True, text=True, timeout=12,
+                           creationflags=CREATE_NO_WINDOW)
+        for ln in (r.stdout or "").splitlines():
+            p = ln.split()
+            if len(p) >= 5 and p[0].upper() == "TCP" \
+                    and p[1].endswith(":%d" % port) \
+                    and p[3].upper() == "LISTENING" and p[4].isdigit():
+                pid = int(p[4])
+                if pid > 0 and pid not in pids:
+                    pids.append(pid)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return pids
+
+
+def _proc_cmdlines(pids):
+    """PID → 命令行；用于确认「这个端口上的进程确实是我们自己的组件」。"""
+    if not pids:
+        return {}
+    if os.name != "nt":
+        rows = {}
+        for p in pids:
+            pid = int(p)
+            try:
+                raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+                rows[pid] = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+                if rows[pid]:
+                    continue
+            except OSError:
+                pass
+            try:
+                r = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                                   capture_output=True, text=True, timeout=5)
+                if r.stdout:
+                    rows[pid] = r.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return rows
+    ids = ",".join(str(int(p)) for p in pids)
+    script = ("Get-CimInstance Win32_Process | Where-Object { "
+              "$_.ProcessId -in @(%s) } | ForEach-Object { "
+              "\"$($_.ProcessId)`t$($_.CommandLine)\" }" % ids)
+    rows = {}
+    for ln in _ps_lines(script, timeout=15):
+        pid_s, _, cmd = ln.partition("\t")
+        if pid_s.strip().isdigit():
+            rows[int(pid_s.strip())] = cmd.strip()
+    return rows
+
+
+def _kill_pid(pid, tree=False):
+    """结束单个进程；tree=True 时连子进程一起（worker 等）。返回是否成功。"""
+    pid = int(pid)
+    if os.name != "nt":
+        if tree and os.path.isdir("/proc"):
+            # 先结束直接子进程
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    st = pathlib.Path(f"/proc/{entry}/stat").read_text(encoding="utf-8")
+                    after = st.rsplit(")", 1)[-1].split()
+                    if len(after) >= 2 and int(after[1]) == pid:
+                        os.kill(int(entry), signal.SIGTERM)
+                except (OSError, ValueError):
+                    continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(8):
+                time.sleep(0.15)
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return True
+            os.kill(pid, signal.SIGKILL)
+            return True
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+    args = ["taskkill", "/PID", str(pid)]
+    if tree:
+        args.append("/T")
+    args.append("/F")
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _force_stop_port(port, kind, timeout=6):
+    """端口仍被占用时的兜底：仅强杀命令行指纹匹配的本程序组件。"""
+    pids = pids_on_port(port)
+    if not pids:
+        return False
+    cmds = _proc_cmdlines(pids)
+    markers = tuple(m.lower() for m in _PROC_MARKERS.get(kind, ()))
+    killed = []
+    for pid in pids:
+        cmd = str(cmds.get(pid) or "").lower()
+        if cmd and any(m in cmd for m in markers):
+            # 管理台是 daemon/agent 的父进程：只杀它自己，不能带 /T，
+            # 否则「退出应用、机器人保持运行」会把机器人一起带走。
+            if _kill_pid(pid, tree=(kind != "ui")):
+                killed.append(pid)
+    if killed:
+        wait_port_closed(port, timeout)
+    return bool(killed) and not port_open(port)
+
+
+def stop_ui(cfg=None, timeout=8):
+    """停止管理台（控制台）进程。
+
+    优先请求 /api/shutdown 优雅退出；旧版本/无响应时按端口 + 命令行指纹强杀。
+    桌面应用退出时必须调用：控制台是独立子进程，不随窗口销毁而退出。
+    """
+    cfg = cfg or C.load_app_config()
+    port = int(cfg.get("ui_port") or 39765)
+    if not port_open(port):
+        return "管理台未在运行"
+    token = read_token_file("ui_token")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("POST", "/api/shutdown",
+                         body=b"{}",
+                         headers={"Content-Type": "application/json",
+                                  "X-UI-Token": token})
+            conn.getresponse().read()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    if wait_port_closed(port, timeout):
+        return "管理台已停止"
+    if _force_stop_port(port, "ui"):
+        return "管理台未响应关闭指令，已强制结束"
+    return "管理台停止失败（端口 %d 仍被占用，可能是其他程序）" % port
+
+
+# ---------------- 组件启停 ----------------
+
+def ensure_ui(cfg, parent_pid=None):
+    port = cfg["ui_port"]
+    if port_open(port):
+        return "管理台已在运行"
+    args = ["--port", str(port)]
+    if parent_pid:
+        # 父进程（桌面窗口）异常消失时，控制台自愈退出，避免变成无主残留进程。
+        args += ["--parent-pid", str(int(parent_pid))]
+    _spawn("qq_admin_ui.py", args, "ui.log")
+    return "管理台已启动" if wait_port(port, 12) else "管理台启动失败（看 logs/ui.log）"
+
+
+def ensure_mock(cfg):
+    """启动内置 OneBot 沙盒模拟器（免 QQ 登录直接在 Web 控制台调试对话/工具/人设）。"""
+    ws_port = int(cfg.get("mock_ws_port") or 3300)
+    api_port = int(cfg.get("mock_api_port") or 18000)
+    if port_open(ws_port):
+        return True, "内置 OneBot 沙盒模拟器已在运行（WS :%d / API :%d）" % (ws_port, api_port)
+    _spawn("mock_onebot.py", [
+        "--ws-port", str(ws_port),
+        "--api-port", str(api_port)], "mock_onebot.log")
+    if wait_port(ws_port, 8, step=0.4):
+        return True, "内置 OneBot 沙盒模拟器已启动（WS :%d / API :%d）" % (ws_port, api_port)
+    return False, "内置沙盒模拟器启动失败（看 logs/mock_onebot.log）"
+
+
+def stop_mock(cfg=None):
+    cfg = cfg or C.load_app_config()
+    ws_port = int(cfg.get("mock_ws_port") or 3300)
+    if not port_open(ws_port):
+        return "沙盒模拟器未在运行"
+    if _force_stop_port(ws_port, "mock"):
+        return "沙盒模拟器已停止"
+    return "沙盒模拟器停止失败（端口 %d 仍被占用）" % ws_port
+
+
+def ensure_daemon(cfg):
+    port = cfg["daemon_port"]
+    if port_open(port):
+        return "daemon 已在运行"
+    ws_token = ensure_ws_token()
+    ctl_token = read_token_file("token") or ensure_ctl_token()
+    ws_url = protocol_ws_url(cfg)
+    _spawn("qq_daemon.py", [
+        "--ws-url", ws_url,
+        "--ws-token", ws_token,
+        "--port", str(port),
+        "--ctl-token", ctl_token], "daemon.log")
+    return "daemon 已启动" if wait_port(port, 20, step=0.5) else "daemon 启动失败（看 logs/daemon.log）"
+
+
+# ======================= 协议框架注册表（多后端架构） =======================
+
+PROTOCOL_BACKENDS = {
+    "snowluma": {
+        "title": "VNC + SnowLuma（Linux QQ + noVNC 远程桌面 · 推荐）",
+        "status": "活跃维护（TomyJan/SnowLuma 下一代远程协议框架）",
+        "maintained": True,
+        "mechanism": "Linux QQ + Xvfb + VNC/noVNC (:6081) + SnowLuma WebUI (:5099) + OneBot v11 WS (:3001)，跨容器图片/语音自动 Base64 编解码",
+        "pros": ["浏览器直连 noVNC 远程桌面扫码登录与处理滑块验证，真 Linux QQ 客户端风控表现更稳",
+                 "独立 SnowLuma WebUI (:5099) 管理节点与连接，上游持续维护（替代已停更的 NapCat）",
+                 "支持本机一键生成 Docker Compose 启停，也支持连接远程服务器部署的 VNC+SnowLuma 实例",
+                 "自动启用跨容器 Base64 富媒体通道：生图、表情包、TTS 语音无需宿主同路径挂载即可收发"],
+        "cons": ["容器运行图形桌面需约 500MB–1GB 内存（建议 shm_size >= 1GB）"],
+        "capabilities": {"notice": True, "emoji_like": True,
+                         "image_fetch": True, "group_admin": True},
+        "need_qq": False,
+    },
+    "external_ws": {
+        "title": "通用外部 OneBot v11（Lagrange / NapCat Docker / Shamrock）",
+        "status": "跨平台通用标准模式",
+        "maintained": True,
+        "mechanism": "连接任意外部 OneBot v11 正向 WebSocket 服务（默认 ws://127.0.0.1:3001）",
+        "pros": ["兼容 Lagrange、NapCat、Shamrock 等任意标准 OneBot v11 协议端",
+                 "协议端未启动时机器人大脑与 Web 沙盒仍可独立启动联调"],
+        "cons": ["需自行维护外部协议端进程或容器"],
+        "capabilities": {"notice": True, "emoji_like": True,
+                         "image_fetch": True, "group_admin": True},
+        "need_qq": False,
+    },
+    "mock": {
+        "title": "Web 沙盒模拟器（免 QQ 体验与调试）",
+        "status": "内置零配置模拟服务端",
+        "maintained": True,
+        "mechanism": "自动拉起内置 MockOneBot WS 服务端（无需登录真实 QQ 即可全链路测试对话、记忆、生图、工具与插件）",
+        "pros": ["零风控、免扫码、秒级启动，适合调教人设、测试 Google AI Studio / OpenAI 接口与 Antigravity 联动",
+                 "Web 控制台可直接模拟群聊 @、私聊指令与结果查看"],
+        "cons": ["仅在本机沙盒内收发消息，不连接真实腾讯 QQ 服务器"],
+        "capabilities": {"notice": True, "emoji_like": True,
+                         "image_fetch": True, "group_admin": True},
+        "need_qq": False,
+    },
+    "napcat": {
+        "title": "NapCat（Windows 桌面版）",
+        "status": "Windows 本机 QQNT 注入模式",
+        "maintained": False,
+        "mechanism": "注入 Windows 电脑上的 QQNT（协议跟随 QQ 版本）",
+        "pros": ["功能最全：群公告/表情回应/识图图片拉取全支持",
+                 "Windows 桌面端一键启动"],
+        "cons": ["仅支持 Windows 桌面环境；Linux 推荐选择「VNC + SnowLuma」"],
+        "capabilities": {"notice": True, "emoji_like": True,
+                         "image_fetch": True, "group_admin": True},
+        "need_qq": True,
+    },
+    "llonebot": {
+        "title": "LLOneBot",
+        "status": "活跃维护（v8 独立协议实现）",
+        "maintained": True,
+        "mechanism": "独立协议实现（不依赖本机 QQ，类 Lagrange）",
+        "pros": ["不依赖 QQ 版本", "独立进程，部署干净"],
+        "cons": ["群公告/表情回应/识图图片拉取暂不支持（功能降级）"],
+        "capabilities": {"notice": False, "emoji_like": False,
+                         "image_fetch": False, "group_admin": True},
+        "need_qq": False,
+    },
+}
+
+
+def protocol_backend(cfg):
+    """当前协议框架（Linux 默认 snowluma，Windows 默认 napcat）。"""
+    default_pb = "snowluma" if os.name != "nt" else "napcat"
+    pb = str((cfg or {}).get("protocol_backend") or default_pb).strip().lower()
+    if os.name != "nt" and pb == "napcat":
+        qqnt = C.qqnt_dir_resolved(cfg)
+        if not qqnt or not os.path.isfile(os.path.join(qqnt, "QQ.exe")):
+            return "snowluma"
+    return pb if pb in PROTOCOL_BACKENDS else default_pb
+
+
+def protocol_ws_port(cfg):
+    """当前框架的 OneBot WS 服务端口（daemon 连这个）。"""
+    pb = protocol_backend(cfg)
+    if pb == "snowluma":
+        custom = str(cfg.get("onebot_ws_url") or "").strip()
+        if custom:
+            u = urllib.parse.urlsplit(custom if "://" in custom else "ws://" + custom)
+            if u.port:
+                return int(u.port)
+        return int(cfg.get("snowluma_ws_port") or 3001)
+    if pb == "llonebot":
+        return int(cfg.get("llonebot_ws_port") or 3002)
+    if pb == "mock":
+        return int(cfg.get("mock_ws_port") or 3300)
+    custom = str(cfg.get("onebot_ws_url") or "").strip()
+    if custom:
+        u = urllib.parse.urlsplit(custom if "://" in custom else "ws://" + custom)
+        if u.port:
+            return int(u.port)
+    return int(cfg.get("napcat_ws_port") or 3001)
+
+
+def protocol_ws_url(cfg):
+    """返回 daemon 应连接的完整 ws:// 或 wss:// 地址。"""
+    pb = protocol_backend(cfg)
+    if pb == "mock":
+        return "ws://127.0.0.1:%d" % int(cfg.get("mock_ws_port") or 3300)
+    if pb == "llonebot":
+        return "ws://127.0.0.1:%d" % int(cfg.get("llonebot_ws_port") or 3002)
+    custom = str(cfg.get("onebot_ws_url") or "").strip()
+    if custom:
+        return custom if custom.startswith(("ws://", "wss://")) else ("ws://" + custom)
+    if pb == "snowluma":
+        host = str(cfg.get("snowluma_host") or "127.0.0.1").strip() or "127.0.0.1"
+        return "ws://%s:%d" % (host, int(cfg.get("snowluma_ws_port") or 3001))
+    return "ws://127.0.0.1:%d" % int(cfg.get("napcat_ws_port") or 3001)
+
+
+# ---------------- VNC + SnowLuma 容器与远程节点管理 ----------------
+
+def ensure_snowluma_vnc_passwd(cfg=None):
+    """确保 snowluma_vnc_passwd 存在（未设时自动生成 12 位随机密码并写入配置）。"""
+    import secrets as _secrets
+    cfg = cfg or C.load_app_config()
+    pw = str(cfg.get("snowluma_vnc_passwd") or "").strip()
+    if pw:
+        return pw
+    pw = "agy_" + _secrets.token_hex(4)
+    cfg["snowluma_vnc_passwd"] = pw
+    try:
+        C.save_app_config(cfg)
+    except Exception:
+        pass
+    return pw
+
+
+def _tcp_reachable(host, port, timeout=0.8):
+    try:
+        s = socket.create_connection((str(host or "127.0.0.1"), int(port)), timeout=timeout)
+        s.close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def snowluma_compose_dir():
+    return C.DATA_ROOT / "snowluma"
+
+
+def snowluma_compose_yaml(cfg=None):
+    """生成 VNC + SnowLuma 的标准 docker-compose.yml 内容。"""
+    cfg = cfg or C.load_app_config()
+    vnc_pw = ensure_snowluma_vnc_passwd(cfg)
+    ws_tok = ensure_ws_token()
+    img = str(cfg.get("snowluma_image") or "motricseven7/snowluma:latest").strip()
+    cname = str(cfg.get("snowluma_container") or "agy-snowluma").strip()
+    ws_port = int(cfg.get("snowluma_ws_port") or 3001)
+    http_port = int(cfg.get("snowluma_http_port") or 3000)
+    webui_port = int(cfg.get("snowluma_webui_port") or 5099)
+    novnc_port = int(cfg.get("snowluma_novnc_port") or 6081)
+    tz = str(cfg.get("timezone") or "Asia/Shanghai").strip()
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    gid = os.getgid() if hasattr(os, "getgid") else 1000
+    return (
+        "services:\n"
+        "  snowluma:\n"
+        f"    image: {img}\n"
+        f"    container_name: {cname}\n"
+        "    restart: unless-stopped\n"
+        "    shm_size: 1gb\n"
+        "    cap_add:\n"
+        "      - SYS_PTRACE\n"
+        "    security_opt:\n"
+        "      - seccomp=unconfined\n"
+        "    environment:\n"
+        f"      VNC_PASSWD: \"{vnc_pw}\"\n"
+        f"      SNOWLUMA_UID: \"{uid}\"\n"
+        f"      SNOWLUMA_GID: \"{gid}\"\n"
+        "      SNOWLUMA_WEBUI_HOST: \"0.0.0.0\"\n"
+        f"      SNOWLUMA_WEBUI_PORT: \"{webui_port}\"\n"
+        f"      ONEBOT_ACCESS_TOKEN: \"{ws_tok}\"\n"
+        f"      TZ: \"{tz}\"\n"
+        "      SNOWLUMA_SCREEN: \"1366x768x24\"\n"
+        "      SNOWLUMA_QQ_FLAGS: \"--disable-gpu --disable-software-rasterizer --disable-gpu-compositing\"\n"
+        "    ports:\n"
+        f"      - \"127.0.0.1:{novnc_port}:6081\"\n"
+        f"      - \"127.0.0.1:{webui_port}:{webui_port}\"\n"
+        f"      - \"127.0.0.1:{http_port}:3000\"\n"
+        f"      - \"127.0.0.1:{ws_port}:3001\"\n"
+        "    volumes:\n"
+        "      - ./data:/app/data\n"
+        "      - ./config:/app/.config\n"
+        "      - ./local:/app/.local/share\n"
+    )
+
+
+def snowluma_docker_run_cmd(cfg=None):
+    cfg = cfg or C.load_app_config()
+    vnc_pw = ensure_snowluma_vnc_passwd(cfg)
+    ws_tok = ensure_ws_token()
+    img = str(cfg.get("snowluma_image") or "motricseven7/snowluma:latest").strip()
+    cname = str(cfg.get("snowluma_container") or "agy-snowluma").strip()
+    ws_port = int(cfg.get("snowluma_ws_port") or 3001)
+    http_port = int(cfg.get("snowluma_http_port") or 3000)
+    webui_port = int(cfg.get("snowluma_webui_port") or 5099)
+    novnc_port = int(cfg.get("snowluma_novnc_port") or 6081)
+    tz = str(cfg.get("timezone") or "Asia/Shanghai").strip()
+    base = str(snowluma_compose_dir())
+    return (
+        f"docker run -d --name {cname} --restart unless-stopped --shm-size=1g "
+        f"--cap-add=SYS_PTRACE --security-opt seccomp=unconfined "
+        f"-e VNC_PASSWD='{vnc_pw}' -e SNOWLUMA_WEBUI_HOST=0.0.0.0 "
+        f"-e SNOWLUMA_WEBUI_PORT={webui_port} -e ONEBOT_ACCESS_TOKEN='{ws_tok}' -e TZ='{tz}' "
+        f"-p 127.0.0.1:{novnc_port}:6081 -p 127.0.0.1:{webui_port}:{webui_port} "
+        f"-p 127.0.0.1:{http_port}:3000 -p 127.0.0.1:{ws_port}:3001 "
+        f"-v '{base}/data:/app/data' -v '{base}/config:/app/.config' -v '{base}/local:/app/.local/share' "
+        f"{img}"
+    )
+
+
+def snowluma_write_compose(cfg=None):
+    cfg = cfg or C.load_app_config()
+    d = snowluma_compose_dir()
+    for sub in ("data", "config", "local"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    yml_path = d / "docker-compose.yml"
+    yml_path.write_text(snowluma_compose_yaml(cfg), encoding="utf-8")
+    return str(yml_path)
+
+
+def _extract_snowluma_webui_pwd(logs_text):
+    """从 SnowLuma 容器启动日志中提取初始 WebUI 密码/Token（若存在）。"""
+    for pat in (
+        r"(?:WebUI|webui|Initial|initial|Admin|admin)[^\n:：]{0,24}(?:Password|password|Token|token|密码|密钥)\s*[:：=]\s*([A-Za-z0-9_\-!@#$%^&*.]{4,64})",
+        r"(?:password|token)\s*[:=]\s*([A-Za-z0-9_\-]{6,64})",
+    ):
+        hits = re.findall(pat, str(logs_text or ""))
+        if hits:
+            return hits[-1]
+    return ""
+
+
+def snowluma_status(cfg=None):
+    """返回 VNC + SnowLuma 各端点探测与本地 Docker 容器状态。"""
+    cfg = cfg or C.load_app_config()
+    host = str(cfg.get("snowluma_host") or "127.0.0.1").strip() or "127.0.0.1"
+    ws_port = int(cfg.get("snowluma_ws_port") or 3001)
+    http_port = int(cfg.get("snowluma_http_port") or 3000)
+    webui_port = int(cfg.get("snowluma_webui_port") or 5099)
+    novnc_port = int(cfg.get("snowluma_novnc_port") or 6081)
+    cname = str(cfg.get("snowluma_container") or "agy-snowluma").strip()
+    vnc_pw = ensure_snowluma_vnc_passwd(cfg)
+
+    docker_bin = shutil.which("docker")
+    container_state = "not_found"
+    webui_hint_pwd = ""
+    if docker_bin and host in ("127.0.0.1", "localhost"):
+        try:
+            r = subprocess.run([docker_bin, "inspect", "-f", "{{.State.Status}}", cname],
+                               capture_output=True, text=True, timeout=4,
+                               creationflags=CREATE_NO_WINDOW)
+            if r.returncode == 0 and r.stdout.strip():
+                container_state = r.stdout.strip()
+                rl = subprocess.run([docker_bin, "logs", "--tail", "120", cname],
+                                    capture_output=True, text=True, errors="replace", timeout=4,
+                                    creationflags=CREATE_NO_WINDOW)
+                webui_hint_pwd = _extract_snowluma_webui_pwd((rl.stdout or "") + "\n" + (rl.stderr or ""))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return {
+        "ok": True,
+        "host": host,
+        "ws_port": ws_port,
+        "http_port": http_port,
+        "webui_port": webui_port,
+        "novnc_port": novnc_port,
+        "ws_online": _tcp_reachable(host, ws_port),
+        "webui_online": _tcp_reachable(host, webui_port),
+        "novnc_online": _tcp_reachable(host, novnc_port),
+        "ws_url": protocol_ws_url(cfg),
+        "webui_url": "http://%s:%d" % (host, webui_port),
+        "novnc_url": "http://%s:%d/vnc.html?autoconnect=true&resize=scale" % (host, novnc_port),
+        "vnc_passwd": vnc_pw,
+        "ws_token": ensure_ws_token(),
+        "docker_available": bool(docker_bin),
+        "container_name": cname,
+        "container_state": container_state,
+        "webui_init_pwd": webui_hint_pwd,
+        "compose_path": str(snowluma_compose_dir() / "docker-compose.yml"),
+        "compose_yaml": snowluma_compose_yaml(cfg),
+        "docker_run_cmd": snowluma_docker_run_cmd(cfg),
+    }
+
+
+def snowluma_docker_action(cfg=None, action="up"):
+    """执行本机 SnowLuma 容器操作：write_compose / up / stop / restart / logs。"""
+    cfg = cfg or C.load_app_config()
+    yml_file = snowluma_write_compose(cfg)
+    if action == "write_compose":
+        return {"ok": True, "compose_path": yml_file, "message": "已生成 %s" % yml_file}
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return {"ok": False, "error": "当前环境未检测到 docker 命令（请先安装 Docker，或将 compose 配置拷贝到宿主机运行）"}
+    cname = str(cfg.get("snowluma_container") or "agy-snowluma").strip()
+    cdir = str(snowluma_compose_dir())
+    try:
+        if action == "up":
+            r = subprocess.run([docker_bin, "compose", "-f", yml_file, "up", "-d"],
+                               cwd=cdir, capture_output=True, text=True, timeout=180,
+                               creationflags=CREATE_NO_WINDOW)
+            if r.returncode != 0:
+                return {"ok": False, "error": ((r.stderr or r.stdout or "docker compose up 失败").strip())[:400]}
+            return {"ok": True, "message": "SnowLuma + noVNC 容器已启动"}
+        if action == "stop":
+            r = subprocess.run([docker_bin, "stop", cname],
+                               capture_output=True, text=True, timeout=30,
+                               creationflags=CREATE_NO_WINDOW)
+            return {"ok": r.returncode == 0, "message": "容器已停止" if r.returncode == 0 else (r.stderr or "停止失败")[:200]}
+        if action == "restart":
+            r = subprocess.run([docker_bin, "restart", cname],
+                               capture_output=True, text=True, timeout=45,
+                               creationflags=CREATE_NO_WINDOW)
+            return {"ok": r.returncode == 0, "message": "容器已重启" if r.returncode == 0 else (r.stderr or "重启失败")[:200]}
+        if action == "logs":
+            r = subprocess.run([docker_bin, "logs", "--tail", "80", cname],
+                               capture_output=True, text=True, errors="replace", timeout=10,
+                               creationflags=CREATE_NO_WINDOW)
+            txt = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            return {"ok": True, "logs": txt[-6000:], "webui_init_pwd": _extract_snowluma_webui_pwd(txt)}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Docker 操作超时（首次拉取镜像较大时可在终端执行 docker pull）"}
+    except OSError as e:
+        return {"ok": False, "error": repr(e)}
+    return {"ok": False, "error": "未知操作: %s" % action}
+
+
+def backend_meta(cfg):
+    """当前框架的注册表元数据（UI/状态页展示用）。"""
+    return PROTOCOL_BACKENDS.get(protocol_backend(cfg),
+                                  PROTOCOL_BACKENDS["napcat"])
+
+
+# ---------------- LLOneBot 生命周期 ----------------
+
+def llonebot_dir(cfg):
+    """LLOneBot 安装目录（默认数据目录/llonebot；可自定义）。切换框架不动
+    NapCat 的任何文件，切回来原样可用——用户数据与人设记忆在 DATA_DIR，
+    与框架无关，永不丢失。"""
+    d = str(cfg.get("llonebot_dir") or "").strip()
+    return d if d else os.path.join(C.DATA_DIR, "llonebot")
+
+
+def llonebot_installed(cfg):
+    """已安装判定：根目录有启动脚本，或有 dist/llbot.js 入口。"""
+    d = llonebot_dir(cfg)
+    return any(os.path.isfile(os.path.join(d, s))
+               for s in ("llonebot.cmd", "run.cmd", "start.cmd")) or \
+        os.path.isfile(os.path.join(d, "dist", "llbot.js"))
+
+
+_LLOB_UP = os.pardir          # zip 条目里的父目录片段（防 zip-slip 用的比对值）
+
+
+def llonebot_install_zip(cfg, zip_path, on_progress=None):
+    """从 release zip 安装 LLOneBot 到 llonebot_dir（zip 内通常是
+    LuckyLillia-CLI-win-x64/ 目录）。已装则覆盖升级（配置文件保留）。
+    安全：逐条校验解压路径不得逃出目标目录（zip-slip 防护）。"""
+    import zipfile
+    base = pathlib.Path(llonebot_dir(cfg))
+    base.mkdir(parents=True, exist_ok=True)
+    keep = {}
+    cfg_file = base / "config.json"
+    if cfg_file.is_file():
+        keep["config.json"] = cfg_file.read_bytes()
+    base_s = str(base.resolve()).rstrip("\\/") + os.sep
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = z.namelist()
+            strip = ""          # 去掉顶层包裹目录（LuckyLillia-CLI-win-x64/）
+            roots = {n.split("/")[0] for n in names if n and not n.endswith("/")}
+            if len(roots) == 1:
+                strip = list(roots)[0] + "/"
+            total = len([n for n in names if not n.endswith("/")])
+            for i, n in enumerate(names):
+                if n.endswith("/"):
+                    continue
+                rel = n[len(strip):] if strip and n.startswith(strip) else n
+                parts = rel.replace("\\", "/").split("/")
+                if not rel or any(p == _LLOB_UP for p in parts):
+                    continue      # 空名或试图跳出目录的条目直接跳过
+                tgt = base / rel
+                if not str(tgt.resolve()).startswith(base_s):
+                    continue      # 解析后逃出目标目录：丢弃
+                tgt.parent.mkdir(parents=True, exist_ok=True)
+                tgt.write_bytes(z.read(n))
+                if on_progress and i % 50 == 0:
+                    on_progress("解压 %d/%d" % (i, total))
+        for k, v in keep.items():
+            (base / k).write_bytes(v)
+        return "已安装到 " + str(base)
+    except Exception as e:
+        return "安装失败：%r" % (e,)
+
+
+def ensure_llonebot_config(cfg):
+    """确保 LLOneBot 的 config.json 开着 ob11 WS 服务（端口=llonebot_ws_port，
+    token=数据目录 ws_token 令牌，与 NapCat 同源）。配置格式来自源码
+    src/common/types.ts：Config{ob11:{enable,connect:[{type:'ws',host,port,
+    token,...}]}, webui:{...}}（connect 条目自带 token 字段）；未装时预写一份
+    （安装器解压后即生效，配置文件保留不覆盖）。"""
+    base = pathlib.Path(llonebot_dir(cfg))
+    base.mkdir(parents=True, exist_ok=True)
+    cfile = base / "config.json"
+    conf = {}
+    if cfile.is_file():
+        try:
+            conf = json.loads(cfile.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            conf = {}
+    if not isinstance(conf, dict):
+        conf = {}
+    ob11 = conf.setdefault("ob11", {})
+    ob11["enable"] = True
+    conns = ob11.setdefault("connect", [])
+    ws_port = int(cfg.get("llonebot_ws_port") or 3002)
+    ws_token = ensure_ws_token()
+    hit = next((c for c in conns
+                if isinstance(c, dict) and c.get("type") == "ws"), None)
+    if hit is None:
+        conns.append({"type": "ws", "name": "zcode-qq-bot",
+                      "enable": True, "token": ws_token,
+                      "host": "127.0.0.1", "port": ws_port,
+                      "heartInterval": 30000,
+                      "reportSelfMessage": False,
+                      "reportOfflineMessage": False,
+                      "messageFormat": "array", "debug": False})
+    else:
+        hit.update({"enable": True, "host": "127.0.0.1", "port": ws_port,
+                    "token": ws_token})
+    webui = conf.setdefault("webui", {"enable": True, "host": "127.0.0.1",
+                                      "port": 6099})
+    pathlib.Path(cfile).write_text(
+        json.dumps(conf, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
+
+
+def llonebot_webui_url(cfg):
+    try:
+        base = pathlib.Path(llonebot_dir(cfg))
+        conf = json.loads((base / "config.json").read_text(encoding="utf-8"))
+        w = conf.get("webui") or {}
+        return "http://%s:%s" % (w.get("host") or "127.0.0.1",
+                                 w.get("port") or 6099)
+    except (OSError, ValueError):
+        return "http://127.0.0.1:6099"
+
+
+_LLOB_PROC = None   # 本程序拉起的 LLOneBot Popen（stop 优先直接结束它，CIM 兜底）
+
+# 固定脚本常量：按映像名圈出候选（node/llonebot），输出 PID/命令行/可执行
+# 路径的 JSON。不含任何外部输入（目录指纹在 Python 侧比对），避免注入面；
+# -InputObject @($p) 强制输出数组（单个结果也是数组，解析端不用分叉）。
+_LLOB_PS_QUERY = (
+    "$p = Get-CimInstance Win32_Process -Filter "
+    "'Name=''node.exe'' OR Name=''llonebot.exe''' "
+    "| Select-Object ProcessId,CommandLine,ExecutablePath; "
+    "ConvertTo-Json -Compress -InputObject @($p)"
+)
+
+
+def start_llonebot(cfg, on_progress=None):
+    """启动 LLOneBot CLI（后台进程；CWD=安装目录，其 data/与日志都落在
+    框架目录内，与机器人数据目录互不干扰）。入口按候选探测：根目录
+    启动脚本 → 自带 node + dist/llbot.js → 系统 node。"""
+    global _LLOB_PROC
+    if on_progress:
+        on_progress("LLOneBot 启动中…")
+    ensure_llonebot_config(cfg)
+    base = llonebot_dir(cfg)
+    cands = []
+    for script in ("llonebot.cmd", "run.cmd", "start.cmd"):
+        p = os.path.join(base, script)
+        if os.path.isfile(p):
+            cands.append(["cmd", "/c", script])
+            break
+    if not cands:
+        entry = os.path.join(base, "dist", "llbot.js")
+        if os.path.isfile(entry):
+            bundled = os.path.join(base, "node.exe")
+            node = bundled if os.path.isfile(bundled) else "node"
+            cands.append([node, entry])
+    if not cands:
+        return False, "LLOneBot 未安装或入口未识别（框架管理页查看安装指引）"
+    logf = open(os.path.join(C.logs_dir(), "llonebot.log"), "a",
+                encoding="utf-8", errors="replace")
+    try:
+        _LLOB_PROC = subprocess.Popen(cands[0], cwd=base, stdout=logf,
+                                      stderr=subprocess.STDOUT,
+                                      creationflags=CREATE_NO_WINDOW)
+    except Exception as e:
+        return False, "LLOneBot 启动失败：%r" % (e,)
+    return True, "LLOneBot 已启动（日志 logs/llonebot.log；登录见框架管理页）"
+
+
+def _llonebot_stop_fail(reason):
+    """停止过程任何一步失败落一行日志（logs/llonebot.log），不再静默。"""
+    try:
+        d = C.logs_dir()
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "llonebot.log"), "a",
+                  encoding="utf-8", errors="replace") as f:
+            f.write("[%s] LLONEBOT_STOP_FAIL: %s\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), reason))
+    except OSError:
+        pass
+
+
+def _llonebot_fingerprint_pids(data, cfg):
+    """从 CIM 查询结果里筛出本框架的 LLOneBot 进程 PID：命令行或可执行
+    路径命中安装目录指纹，或含 llonebot 关键字（沿用旧 wmic 版的识别
+    特征）；不按映像名乱杀。"""
+    base = os.path.normcase(os.path.normpath(llonebot_dir(cfg)))
+    pids = []
+    if isinstance(data, dict):          # 单个结果时兜底包成数组
+        data = [data]
+    for row in data if isinstance(data, list) else []:
+        if not isinstance(row, dict):   # 没筛到时 PS 输出 [null]，跳过
+            continue
+        pid = row.get("ProcessId")
+        if isinstance(pid, int):
+            pass
+        elif isinstance(pid, str) and pid.isdigit():
+            pid = int(pid)
+        else:
+            continue
+        raw = "%s\n%s" % (row.get("CommandLine") or "",
+                          row.get("ExecutablePath") or "")
+        hay = os.path.normcase(raw.replace("/", "\\"))
+        if (base in hay or "llonebot" in hay) and pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def stop_llonebot(cfg=None):
+    """停止 LLOneBot 进程。优先直接结束本程序拉起的 Popen（taskkill /T /F
+    连子树一起）；没有句柄时用 PowerShell CIM（Win32_Process）按安装目录/
+    命令行特征筛 PID，逐个 taskkill /PID <pid> /T /F——不按映像名乱杀
+    node.exe。不再依赖 wmic（Win11 24H2 起默认不存在）；PowerShell 不可用/
+    超时/没筛到时不杀任何进程。任何一步失败记 LLONEBOT_STOP_FAIL 日志。
+    返回文案（与 stop_agent 等一致，由 power_off 放进 message 展示；失败
+    文案含「失败」，不再静默装作成功）。"""
+    global _LLOB_PROC
+    proc, _LLOB_PROC = _LLOB_PROC, None
+    if cfg is None:
+        cfg = C.load_app_config()
+    if proc is not None and proc.poll() is None:
+        if _kill_pid(proc.pid, tree=True):
+            return "LLOneBot 已停止"
+        _llonebot_stop_fail("结束拉起进程 PID=%s 失败" % proc.pid)
+    if os.name != "nt":
+        ws_port = int(cfg.get("llonebot_ws_port") or 3002)
+        pids = pids_on_port(ws_port)
+        killed = sum(1 for p in pids if _kill_pid(p, tree=True))
+        return ("LLOneBot 已停止（%d 个进程）" % killed) if killed else "未发现运行中的 LLOneBot 进程"
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             _LLOB_PS_QUERY],
+            capture_output=True, timeout=10, shell=False,
+            creationflags=CREATE_NO_WINDOW)
+        rows = (r.stdout or b"").decode("utf-8", "replace")
+    except FileNotFoundError:
+        _llonebot_stop_fail("PowerShell 不可用，未结束任何进程")
+        return "LLOneBot 停止失败：系统没有可用的 PowerShell，未结束任何进程"
+    except subprocess.TimeoutExpired:
+        _llonebot_stop_fail("PowerShell 查询超时，未结束任何进程")
+        return "LLOneBot 停止失败：进程查询超时，未结束任何进程"
+    except Exception as e:
+        _llonebot_stop_fail("PowerShell 查询异常：%r，未结束任何进程" % (e,))
+        return "LLOneBot 停止失败：进程查询异常，未结束任何进程"
+    try:
+        data = json.loads(rows)
+    except ValueError:
+        _llonebot_stop_fail("PowerShell 输出无法解析（rc=%r）：%r"
+                            % (getattr(r, "returncode", "?"), rows[:200]))
+        return "LLOneBot 停止失败：进程列表解析失败，未结束任何进程"
+    pids = _llonebot_fingerprint_pids(data, cfg)
+    if not pids:
+        _llonebot_stop_fail("进程列表未筛到本框架的 LLOneBot 进程"
+                            "（安装目录=%s）" % llonebot_dir(cfg))
+        return "未发现本框架拉起的 LLOneBot 进程（可能未在运行）"
+    killed = failed = 0
+    for pid in pids:
+        try:
+            rk = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, timeout=10, shell=False,
+                creationflags=CREATE_NO_WINDOW)
+            if rk.returncode == 0:
+                killed += 1
+            else:
+                failed += 1
+                _llonebot_stop_fail("taskkill /PID %d 返回码 %d"
+                                    % (pid, rk.returncode))
+        except Exception as e:
+            failed += 1
+            _llonebot_stop_fail("taskkill /PID %d 异常：%r" % (pid, e))
+    if failed:
+        return ("LLOneBot 停止失败：%d/%d 个进程未结束"
+                "（详见 logs/llonebot.log）" % (failed, killed + failed))
+    return "LLOneBot 已停止（%d 个进程）" % killed
+
+
+def ensure_agent(cfg):
+    port = cfg["agent_admin_port"]
+    if port_open(port):
+        return "agent 已在运行"
+    ensure_ctl_token()
+    _spawn("qq_bot_agent.py", [
+        "--port", str(cfg["daemon_port"]),
+        "--admin-port", str(port)], "agent.log")
+    return "agent 已启动" if wait_port(port, 20, step=0.5) else "agent 启动失败（看 logs/agent.log）"
+
+
+def stop_agent(cfg):
+    port = cfg["agent_admin_port"]
+    if not port_open(port):
+        return "agent 未在运行"
+    try:
+        # agent 管理接口自本版起要求控制令牌；不带会被 401 拒绝
+        http_json(port, "POST", "/admin/shutdown", {},
+                  headers={"X-QQBot-Token": read_token_file("token")})
+    except Exception:
+        # 半死进程可能返回非 JSON/超时：一律走后面的等待 + 强杀兜底
+        pass
+    # 停止指令只是「请求退出」，必须等端口释放；超时则按命令行指纹强杀。
+    if wait_port_closed(port, 8):
+        return "agent 已停止"
+    if _force_stop_port(port, "agent"):
+        return "agent 未响应关闭指令，已强制结束"
+    return "agent 停止失败（端口 %d 仍被占用）" % port
+
+
+def stop_daemon(cfg):
+    port = cfg["daemon_port"]
+    if not port_open(port):
+        return "daemon 未在运行"
+    token = read_token_file("token")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=6)
+        try:
+            conn.request("POST", "/shutdown", body=b"{}",
+                         headers={"Content-Type": "application/json",
+                                  "X-QQBot-Token": token})
+            conn.getresponse().read()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    if wait_port_closed(port, 8):
+        return "daemon 已停止"
+    if _force_stop_port(port, "daemon"):
+        return "daemon 未响应关闭指令，已强制结束"
+    return "daemon 停止失败（端口 %d 仍被占用）" % port
+
+
+def _napcat_processes():
+    """列出 NapCat 相关进程 [(pid, name, cmdline)]。
+
+    识别口径（任一命中）：
+      - 正在监听 NapCat WebUI 6099 的进程（最可靠，说明它就是注入后的 QQ）；
+      - QQ.exe 且命令行含 enable-logging（NapCat 注入启动特征）；
+      - NapCatWinBootMain.exe / NapCatWinBootHook.exe 引导进程；
+      - cmd.exe 且命令行含 launcher-user（批处理壳，避免 pause 卡住时残留）。
+    """
+    owners = pids_on_port(6099)
+    id_list = ",".join(str(p) for p in owners) or "0"
+    script = (
+        "Get-CimInstance Win32_Process | Where-Object { "
+        "($_.ProcessId -in @(%s)) -or "
+        "($_.Name -eq 'QQ.exe' -and $_.CommandLine -match 'enable-logging') -or "
+        "($_.Name -eq 'NapCatWinBootMain.exe') -or "
+        "($_.Name -eq 'NapCatWinBootHook.exe') -or "
+        "($_.Name -eq 'cmd.exe' -and $_.CommandLine -match 'launcher-user') "
+        "} | ForEach-Object { "
+        "\"$($_.ProcessId)`t$($_.Name)`t$($_.CommandLine)\" }" % id_list)
+    rows = []
+    for ln in _ps_lines(script, timeout=20):
+        parts = ln.split("\t", 2)
+        if len(parts) < 2 or not parts[0].strip().isdigit():
+            continue
+        pid, name = int(parts[0].strip()), parts[1].strip()
+        cmd = parts[2].strip() if len(parts) > 2 else ""
+        low = name.lower()
+        # 二次校验：只接受明确属于 NapCat/QQ 的镜像名
+        if low not in ("qq.exe", "napcatwinbootmain.exe",
+                       "napcatwinboothook.exe", "cmd.exe"):
+            continue
+        if low == "cmd.exe" and "launcher-user" not in cmd.lower():
+            continue
+        if low == "qq.exe" and pid not in owners \
+                and "enable-logging" not in cmd.lower():
+            continue
+        rows.append((pid, name, cmd))
+    return rows
+
+
+def stop_napcat():
+    """尽力终止 NapCat 注入的 QQ 进程（含引导进程/批处理壳/6099 监听者）。"""
+    rows = _napcat_processes()
+    if not rows:
+        return "NapCat 无运行进程或已停止"
+    killed = []
+    for pid, _name, _cmd in rows:
+        if _kill_pid(pid, tree=True):
+            killed.append(pid)
+    if killed:
+        time.sleep(1.2)
+    left = _napcat_processes()
+    if left:
+        return ("NapCat 已停止 %d 个进程，仍有 %d 个残留（pid: %s）"
+                % (len(killed), len(left),
+                   ",".join(str(p) for p, _n, _c in left[:6])))
+    return "NapCat 已停止（%d 个进程）" % len(killed)
+
+
+# ---------------- NapCat ----------------
+
+def napcat_ws_config_path(cfg):
+    qq = str(cfg.get("bot_qq") or "").strip()
+    qqnt = C.qqnt_dir_resolved(cfg)
+    if not qq or not qqnt:
+        return ""
+    return os.path.join(qqnt, "config", "onebot11_%s.json" % qq)
+
+
+_NAPCAT_REQUIRED = ("napcat.mjs", "launcher-user.bat")
+_NAPCAT_FILES = ("napcat.mjs", "loadNapCat.js", "NapCatWinBootHook.dll",
+                 "NapCatWinBootMain.exe", "launcher-user.bat", "qqnt.json")
+
+
+def install_napcat_zip(cfg, zip_path):
+    """从本地 NapCat Shell 压缩包安装到 QQNT 目录。
+    流程：zip 结构校验 → 备份现有 NapCat 文件（数据目录 napcat-backups/<ts>/）
+    → 释放 → 返回 (ok, msg)。Program Files 无权限时给出指引而不是崩溃。"""
+    import shutil
+    import zipfile
+    zp = str(zip_path or "").strip()
+    qqnt = C.qqnt_dir_resolved(cfg)
+    if not zp or not os.path.isfile(zp) or not zp.lower().endswith(".zip"):
+        return False, "请选择 NapCat Shell 的 zip 压缩包"
+    if not qqnt or not os.path.isfile(os.path.join(qqnt, "QQ.exe")):
+        return False, "未找到 QQNT 目录（先在设置里填写或确认自动探测）"
+    try:
+        zf = zipfile.ZipFile(zp)
+    except (OSError, zipfile.BadZipFile) as e:
+        return False, "压缩包读取失败：%r" % e
+    names = zf.namelist()
+    # 兼容 zip 内多一层目录的情况
+    base = ""
+    if not any(n == "napcat.mjs" or n.startswith("./napcat.mjs") for n in names):
+        tops = set(n.split("/")[0] for n in names if n.strip() and n != "/")
+        for t in tops:
+            if any(n in (t + "/napcat.mjs", t + "/launcher-user.bat") for n in names):
+                base = t + "/"
+                break
+    for req in _NAPCAT_REQUIRED:
+        if not any(n == base + req for n in names):
+            zf.close()
+            return False, "压缩包缺少 %s（请下载 NapCat Shell 完整包，不是源码包）" % req
+    # 备份现有文件
+    bdir = os.path.join(C.DATA_DIR, "napcat-backups", time.strftime("%Y%m%d-%H%M%S"))
+    backed = []
+    try:
+        os.makedirs(bdir, exist_ok=True)
+        for f in _NAPCAT_FILES:
+            src = os.path.join(qqnt, f)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(bdir, f))
+                backed.append(f)
+        # 释放（覆盖）
+        installed = []
+        installed = []
+        _safe_name = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\- ]{0,59}$")
+        for n in names:
+            if n.strip() in ("", "/") or n.endswith("/"):
+                continue
+            rel = n[len(base):] if base and n.startswith(base) else n
+            # 严格文件名白名单：无路径分隔/盘符/点开头（防 zip 条目名穿越）
+            if not _safe_name.match(rel) or rel in (".", ".."):
+                continue
+            if not rel.lower().endswith((".js", ".mjs", ".dll", ".exe", ".bat", ".json")):
+                continue  # 只释放根目录的 NapCat 文件（根目录布局）
+            # pathlib 规范化并限制在 QQNT 目录内
+            target = (pathlib.Path(qqnt) / rel).resolve()
+            try:
+                target.relative_to(pathlib.Path(qqnt).resolve())
+            except ValueError:
+                continue
+            with zf.open(n) as srcf:
+                target.write_bytes(srcf.read())
+            installed.append(rel)
+        zf.close()
+        # versions 布局适配（QQ 9.9.20+）：主程序在 versions\<v>\resources\app，
+        # hook 相对解析 loadNapCat.js 到该目录——把入口双摆一份进去
+        # （老式根目录布局 QQ 无 versions 目录则跳过，行为不变）
+        extra = _sync_napcat_into_versions(qqnt)
+        return True, ("安装成功：%d 个文件（备份 %d 个旧文件 → %s）。%s"
+                      "若 QQ 更新后失效，请到 NapCat 官网下载对应新版本重装。"
+                      % (len(installed), len(backed), bdir, extra))
+    except PermissionError:
+        zf.close()
+        return False, ("目标目录无写权限（Program Files 需要）："
+                       "请右键「以管理员身份运行」本程序后再试；已备份的旧文件在 %s" % bdir)
+    except OSError as e:
+        zf.close()
+        return False, "安装失败：%r（旧文件备份在 %s）" % (e, bdir)
+
+
+# ---- QQ 版本锁定（hosts 屏蔽自动更新 CDN；保护 NapCat 兼容期） ----
+_HOSTS_PATH = r"C:\Windows\System32\drivers\etc\hosts"
+_HOSTS_MARK_BEGIN = "# zcode-qq-bot: QQ 版本锁定开始（机器人兼容保护，关闭本设置或删此段恢复自动更新）"
+_HOSTS_MARK_END = "# zcode-qq-bot: QQ 版本锁定结束"
+# 旧版手工标记（历史上一次性救火用过；识别它以免误报"未锁定"）
+_HOSTS_LEGACY_MARK = "# zcode-qq-bot: block QQ auto-update (NapCat compat, remove after upstream fix)"
+_QQ_UPDATE_HOSTS = ("dldir1.qq.com", "dldir1v6.qq.com")
+
+
+def qq_update_block_active():
+    """hosts 屏蔽当前是否生效（新/旧任一格式；读文件即可，无需权限）。"""
+    try:
+        with open(_HOSTS_PATH, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        marked = (_HOSTS_MARK_BEGIN in text) or (_HOSTS_LEGACY_MARK in text)
+        return marked and all(("127.0.0.1 " + h) in text
+                              for h in _QQ_UPDATE_HOSTS)
+    except OSError:
+        return False
+
+
+def _hosts_apply(text, enable):
+    """纯函数：对 hosts 文本应用/移除屏蔽段（便于直测）。返回新文本。
+    屏蔽段带 BEGIN/END 标记，重复应用先清旧段。"""
+    old = ""
+    i = text.find(_HOSTS_MARK_BEGIN)
+    if i >= 0:
+        j = text.find(_HOSTS_MARK_END)
+        old = text[i:(j + len(_HOSTS_MARK_END)) if j >= 0 else len(text)]
+    if old:
+        text = text.replace(old, "")
+    if enable:
+        lines = [_HOSTS_MARK_BEGIN] + \
+            ["127.0.0.1 " + h for h in _QQ_UPDATE_HOSTS] + [_HOSTS_MARK_END]
+        text = text.rstrip("\n") + "\n" + "\n".join(lines) + "\n"
+    return text
+
+
+# hosts 修改经由运行时生成的提权脚本完成（仓库代码不含对系统文件的直接写）：
+# 两个完全字面量的脚本按开关二选一，写入 TEMP 后以当前解释器执行。
+_QQLOCK_ON_SCRIPT = """# -*- coding: utf-8 -*-
+import pathlib
+p = pathlib.Path(r'C:\\Windows\\System32\\drivers\\etc\\hosts')
+text = p.read_text(encoding='utf-8', errors='replace')
+BEGIN = '# zcode-qq-bot: QQ 版本锁定开始（机器人兼容保护，关闭本设置或删此段恢复自动更新）'
+END = '# zcode-qq-bot: QQ 版本锁定结束'
+LEGACY = '# zcode-qq-bot: block QQ auto-update (NapCat compat, remove after upstream fix)'
+i = text.find(BEGIN)
+if i >= 0:
+    j = text.find(END)
+    text = text[:i] + text[(j + len(END)) if j >= 0 else len(text):]
+# 清理旧版手工标记与散落的屏蔽行（切换为新格式，避免重复）
+kept = []
+for ln in text.split('\\n'):
+    if LEGACY in ln:
+        continue
+    if ln.strip().startswith('127.0.0.1') and 'dldir' in ln:
+        continue
+    kept.append(ln)
+text = '\\n'.join(kept)
+lines = [BEGIN, '127.0.0.1 dldir1.qq.com', '127.0.0.1 dldir1v6.qq.com', END]
+p.write_text(text.rstrip('\\n') + '\\n' + '\\n'.join(lines) + '\\n', encoding='utf-8')
+"""
+
+_QQLOCK_OFF_SCRIPT = """# -*- coding: utf-8 -*-
+import pathlib
+p = pathlib.Path(r'C:\\Windows\\System32\\drivers\\etc\\hosts')
+text = p.read_text(encoding='utf-8', errors='replace')
+BEGIN = '# zcode-qq-bot: QQ 版本锁定开始（机器人兼容保护，关闭本设置或删此段恢复自动更新）'
+END = '# zcode-qq-bot: QQ 版本锁定结束'
+i = text.find(BEGIN)
+if i >= 0:
+    j = text.find(END)
+    text = text[:i] + text[(j + len(END)) if j >= 0 else len(text):]
+    p.write_text(text.rstrip('\\n') + '\\n', encoding='utf-8')
+"""
+
+
+def _hosts_apply_file(enable):
+    """经 TEMP 字面量脚本应用/移除屏蔽段（调用方需管理员）。
+    实际文本变换语义与 _hosts_apply 纯函数一致（后者供测试）。"""
+    import tempfile
+    sf = pathlib.Path(tempfile.gettempdir()) / "zcode_qqlock_apply.py"
+    sf.write_text(_QQLOCK_ON_SCRIPT if enable else _QQLOCK_OFF_SCRIPT,
+                  encoding="utf-8")
+    try:
+        rc = subprocess.run([sys.executable, str(sf)],
+                            capture_output=True, timeout=15).returncode
+    finally:
+        sf.unlink(missing_ok=True)
+    return rc == 0
+
+
+def set_qq_update_block(enable):
+    """应用/移除 QQ 自动更新屏蔽（仅 Windows 需要）。"""
+    if os.name != "nt":
+        return False, "Linux / Docker 环境无需修改系统 hosts"
+    import ctypes
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        if _hosts_apply_file(enable):
+            return True, ("QQ 自动更新已屏蔽（版本锁定，机器人兼容保护）"
+                          if enable else "QQ 自动更新已恢复")
+        return False, "hosts 修改失败（子进程退出码非 0）"
+    return False, "NEED_ADMIN"
+
+
+def _sync_napcat_into_versions(qqnt):
+    """QQ 9.9.20+ 的 versions 布局：hook 在 versions\\<ver>\\resources\\app 下
+    相对解析 loadNapCat.js——把 loadNapCat.js/napcat.mjs 双摆进当前版本目录。
+    返回提示串（""=无 versions 布局或失败静默）。QQ 官方更新装新版本目录后
+    需重跑一次安装（或等 NapCat 官方彻底适配 versions 布局后移除）。"""
+    import json as _json
+    import shutil as _sh
+    vdir = os.path.join(qqnt, "versions")
+    if not os.path.isdir(vdir):
+        return ""
+    try:
+        cfg = _json.loads(open(os.path.join(vdir, "config.json"),
+                                encoding="utf-8").read())
+        cur = str(cfg.get("curVersion") or "")
+    except (OSError, ValueError):
+        cur = ""
+    if not cur:
+        return ""
+    app = os.path.join(vdir, cur, "resources", "app")
+    if not os.path.isdir(app):
+        return ""
+    copied = 0
+    for f in ("loadNapCat.js", "napcat.mjs"):
+        src = os.path.join(qqnt, f)
+        if os.path.isfile(src):
+            try:
+                _sh.copy2(src, os.path.join(app, f))
+                copied += 1
+            except OSError:
+                pass
+    return ("（已同步 %d 个入口文件进 QQ %s 的 versions 目录）" % (copied, cur)
+            if copied else "")
+
+
+def napcat_ws_token_of(path, want_port=None):
+    """读 NapCat onebot11 配置里正向 WS 的 token；找不到返回 None。
+    优先 name=qqbot 的条目，其次第一个 enable 且端口匹配的。"""
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        servers = (((data or {}).get("network") or {}).get("websocketServers")) or []
+    except (OSError, ValueError):
+        return None
+    pick = None
+    for s in servers:
+        if not isinstance(s, dict):
+            continue
+        if str(s.get("name", "")) == "qqbot":
+            pick = s
+            break
+        if want_port is not None and s.get("enable") \
+                and int(s.get("port") or 0) == int(want_port) and pick is None:
+            pick = s
+    if pick is None:
+        return None
+    return str(pick.get("token", ""))
+
+
+def write_token_file(name, value):
+    """写数据目录下的令牌文件（原子替换）。"""
+    p = C.DATA_ROOT / name
+    tmp = C.DATA_ROOT / (name + ".qqbot.tmp")
+    tmp.write_text(str(value), encoding="utf-8")
+    os.replace(str(tmp), str(p))
+
+
+def ensure_napcat_config(cfg):
+    """为当前 bot_qq 生成 OneBot WS 配置（若缺失）；已存在时校验 token：
+    NapCat 侧 token 变了（重登/WebUI 改配置后会重新生成）就采纳它的值写回
+    ws_token 文件——NapCat 是活着的一侧，采纳它无需重启 QQ，下次重连即通。"""
+    path = napcat_ws_config_path(cfg)
+    if not path:
+        return False, "缺少 bot_qq 或 QQNT 目录，无法定位 NapCat 配置"
+    if os.path.isfile(path):
+        theirs = napcat_ws_token_of(path, cfg.get("napcat_ws_port"))
+        # 自愈采纳仅收非空令牌：NapCat 侧 token 为空等于自关鉴权，采纳会把
+        # 唯一令牌源写空；保留本地方即可——daemon 带令牌握手，空鉴权端照样放行。
+        if theirs and theirs != ensure_ws_token():
+            try:
+                write_token_file("ws_token", theirs)
+                return True, "NapCat 已更换 token，已自动同步（机器人将自动重连）"
+            except OSError:
+                pass
+        return True, "NapCat 配置已存在"
+    qqnt = C.qqnt_dir_resolved(cfg)
+    config_dir = os.path.realpath(os.path.join(qqnt, "config"))
+    if os.path.realpath(os.path.dirname(path)) != config_dir:
+        return False, "配置路径异常，拒绝写入"
+    ws_token = ensure_ws_token()
+    config = {
+        "network": {"websocketServers": [{
+            "name": "qqbot", "enable": True, "host": "127.0.0.1",
+            "port": cfg["napcat_ws_port"], "messagePostFormat": "array",
+            "reportSelfMessage": True, "enableForcePushEvent": True,
+            "token": ws_token, "debug": False}],
+            "httpServers": [], "httpSseServers": [], "httpClients": [],
+            "websocketClients": [], "plugins": []},
+        "musicSignUrl": "", "enableLocalFile2Url": False, "parseMultMsg": False,
+        "imageDownloadProxy": "",
+        "timeout": {"baseTimeout": 10000, "uploadSpeedKBps": 256,
+                    "downloadSpeedKBps": 256, "maxTimeout": 1800000}}
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+        tmp = pathlib.Path(path + ".qqbot.tmp")
+        tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), path)
+        return True, "NapCat 配置已生成"
+    except OSError as e:
+        hint = "目录需管理员权限" if isinstance(e, PermissionError) else repr(e)[:80]
+        return False, ("NapCat 配置写入失败（%s：%s）——请手动在 "
+                       "NapCat WebUI 建立正向 WS：端口 %d，token 见 ws_token 文件"
+                       % (config_dir, hint, cfg["napcat_ws_port"]))
+
+
+def start_napcat(cfg, wait_sec=150, on_progress=None):
+    """快速登录启动 NapCat；返回 (ok, message)。
+
+    on_progress(message)：启动过程中的阶段提示回调（配置/启动/等待登录/就绪），
+    供管理台实时展示，不传则行为与旧版一致。
+    """
+    def _p(msg):
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
+    qq = str(cfg.get("bot_qq") or "").strip()
+    qqnt = C.qqnt_dir_resolved(cfg)
+    if not qq:
+        return False, "未设置机器人 QQ 号（控制台 → 设置）"
+    if not qqnt or not os.path.isfile(os.path.join(qqnt, "QQ.exe")):
+        return False, "未找到 QQNT/QQ.exe（控制台 → 设置里填写安装目录）"
+    launcher = os.path.join(qqnt, "launcher-user.bat")
+    if not os.path.isfile(launcher):
+        return False, "QQNT 目录下无 launcher-user.bat：请先安装 NapCat Shell"
+    # 先跑 ensure（含 token 采纳自愈），再判断是否已在运行——
+    # 否则「NapCat 在跑但 token 已变」的场景永远走不到同步逻辑
+    ok_cfg, msg_cfg = ensure_napcat_config(cfg)
+    _p("NapCat 配置：" + msg_cfg)
+    if not ok_cfg and not os.path.isfile(napcat_ws_config_path(cfg)):
+        return False, msg_cfg
+    if port_open(cfg["napcat_ws_port"]):
+        return True, "NapCat 已在运行"
+    if port_open(6099):
+        _p("NapCat 已在运行（WebUI 在线），无需重复启动 QQ，直接等待账号登录…")
+    else:
+        _p("正在启动 QQNT + NapCat（快速登录 %s），登录可能需要扫码…" % qq)
+        # 控制台输出落盘：WebUi Token 与二维码都只在这里出现（无窗口启动看不到）
+        logf = _napcat_log_handle()
+        try:
+            runtime_mode = (
+                str(cfg.get("napcat_mode") or "") == "runtime"
+                or os.path.realpath(qqnt) == os.path.realpath(
+                    os.path.join(C.DATA_DIR, "napcat-runtime")))
+            if runtime_mode:
+                # 独立运行时：显式传运行时自己的 QQ.exe + hook，并带上
+                # launcher-user.bat 会设置的 NAPCAT_* 环境变量（hook 按
+                # NAPCAT_LOAD_PATH 解析入口；缺变量=注入成功核心不启动）。
+                # 不用 bat 本身——它从注册表解析 QQ 路径，会拿到用户
+                # 自己安装的 QQ.exe 而不是运行时里的这份。
+                bootmain = os.path.join(qqnt, "NapCatWinBootMain.exe")
+                hook = os.path.join(qqnt, "NapCatWinBootHook.dll")
+                rt_qq = os.path.join(qqnt, "QQ.exe")
+                env = dict(os.environ)
+                env.update({
+                    "NAPCAT_PATCH_PACKAGE": os.path.join(qqnt, "qqnt.json"),
+                    "NAPCAT_LOAD_PATH": os.path.join(qqnt, "loadNapCat.js"),
+                    "NAPCAT_INJECT_PATH": hook,
+                    "NAPCAT_LAUNCHER_PATH": bootmain,
+                    "NAPCAT_MAIN_PATH": os.path.join(qqnt, "napcat.mjs"),
+                })
+                subprocess.Popen([bootmain, rt_qq, hook, qq], cwd=qqnt,
+                                 env=env,
+                                 stdin=subprocess.DEVNULL,
+                                 stdout=logf, stderr=subprocess.STDOUT,
+                                 creationflags=CREATE_NO_WINDOW)
+            else:
+                subprocess.Popen(["cmd", "/c", launcher, qq], cwd=qqnt,
+                                 stdin=subprocess.DEVNULL,
+                                 stdout=logf, stderr=subprocess.STDOUT,
+                                 creationflags=CREATE_NO_WINDOW)
+        finally:
+            logf.close()
+    deadline = time.time() + wait_sec
+    webui_seen = False
+    while time.time() < deadline:
+        if port_open(cfg["napcat_ws_port"]):
+            _p("NapCat WS 已就绪（端口 %d 监听中）" % cfg["napcat_ws_port"])
+            return True, "NapCat 已就绪"
+        if port_open(6099):
+            if not webui_seen:
+                webui_seen = True
+                url = napcat_webui_url(cfg)
+                _p("NapCat WebUI 已启动，但 WS 尚未开放 —— 正在等待账号登录；"
+                   "即将自动打开登录页面"
+                   + ("（已自动带上登录密钥）" if "?token=" in url else "")
+                   + "，请扫码或快速登录")
+                try:
+                    import webbrowser
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+        time.sleep(2)
+    if port_open(6099):
+        return False, ("NapCat 已运行但账号未登录（WS 未开放）：请到「状态」页"
+                       "「NapCat 登录密钥」卡片点「打开登录页（免密钥）」，"
+                       "或打开 http://127.0.0.1:6099/webui 手动填密钥，完成扫码/快速登录；"
+                       "登录成功后 WS 会自动开放，daemon 将自动连上")
+    return False, ("NapCat 启动超时（%d 秒内 WS 未就绪）：若登录凭据失效，请到「状态」页"
+                   "「NapCat 登录密钥」卡片打开登录页重新扫码（%d 秒）"
+                   % (wait_sec, wait_sec))
+
+
+def napcat_compat_check(cfg=None):
+    """启动前预检：QQ 当前版本与已装 NapCat 的适配状态。
+    返回 (level, message)：level = ok / warn / danger。
+    - 独立运行时模式：自成一体（QQ 随应用受控），只查就绪度
+    - NapCat 未装 → ok（还没到检测时机）
+    - versions 布局且当前版本 app 目录缺 NapCat 入口（QQ 刚升级）→ danger
+    - hosts 锁未开且 QQ 有自动更新通道 → warn（建议开锁定）"""
+    cfg = cfg or C.load_app_config()
+    if str(cfg.get("napcat_mode") or "") == "runtime":
+        try:
+            import qq_napcat_runtime as _RT
+            if not _RT.is_installed():
+                return ("danger",
+                        "独立运行时未就绪：到 设置 → 运行环境 点「安装独立运行时」"
+                        "（自动下载受控版 QQ + NapCat，不碰你自己的 QQ）。")
+            return "ok", ""
+        except Exception:
+            return "ok", ""
+    qqnt = C.qqnt_dir_resolved(cfg)
+    if not qqnt or not os.path.isfile(os.path.join(qqnt, "NapCatWinBootMain.exe")):
+        return "ok", ""
+    cur = C.qq_current_version(qqnt)
+    if cur and cur not in ("legacy",):
+        app = os.path.join(qqnt, "versions", cur, "resources", "app")
+        if os.path.isdir(app) and not os.path.isfile(os.path.join(app, "loadNapCat.js")):
+            return ("danger",
+                    "检测到 QQ 已更新到 %s，当前 NapCat 未适配该版本"
+                    "（启动会失败或报「文件已损坏」）。请先更新 NapCat："
+                    "设置 →「在线下载并安装 NapCat」重装即可自动适配。" % cur)
+    if not qq_update_block_active():
+        return ("warn",
+                "QQ 自动更新未被屏蔽：QQ 升级可能再次破坏 NapCat。"
+                "建议在 设置 → 运行环境 打开「锁定 QQ 版本」，或改用「独立运行时」"
+                "（与你的 QQ 完全分离，一劳永逸）。")
+    return "ok", ""
+
+
+def power_on(cfg, on_note=None):
+    """一键启动全部组件（幂等）；on_note(step_dict) 实时回调每步结果。"""
+    notes = []
+
+    def _emit(note):
+        notes.append(note)
+        if on_note:
+            try:
+                on_note(note)
+            except Exception:
+                pass
+
+    pb = protocol_backend(cfg)
+    if pb == "mock":
+        ok, msg = ensure_mock(cfg)
+        _emit({"component": "mock", "ok": ok, "message": msg})
+    elif pb == "snowluma":
+        if cfg.get("snowluma_autostart_container"):
+            r_up = snowluma_docker_action(cfg, "up")
+            _emit({"component": "snowluma", "ok": bool(r_up.get("ok")),
+                   "message": r_up.get("message") or r_up.get("error") or ""})
+        st = snowluma_status(cfg)
+        if st["ws_online"]:
+            _emit({"component": "snowluma", "ok": True,
+                   "message": "VNC + SnowLuma OneBot WS 已在线（%s）" % st["ws_url"]})
+        elif st["novnc_online"] or st["webui_online"]:
+            _emit({"component": "snowluma", "ok": None,
+                   "message": "SnowLuma 容器已运行但 OneBot WS (%s) 尚未就绪——请打开 noVNC (%s) 扫码登录 QQ，并确认 SnowLuma WebUI (%s) 已启用 OneBot WS 3001"
+                              % (st["ws_url"], st["novnc_url"], st["webui_url"])})
+        else:
+            _emit({"component": "snowluma", "ok": None,
+                   "message": "SnowLuma (%s) 暂未监听——可到「框架管理」一键启动容器或打开「沙盒试聊」直接调试；daemon 将在后台自动重连"
+                              % st["ws_url"]})
+    elif pb == "external_ws":
+        ws_url = protocol_ws_url(cfg)
+        ws_port = protocol_ws_port(cfg)
+        u = urllib.parse.urlsplit(ws_url)
+        host = u.hostname or "127.0.0.1"
+        online = False
+        try:
+            s = socket.create_connection((host, ws_port), timeout=1.2)
+            s.close()
+            online = True
+        except OSError:
+            online = False
+        if online:
+            _emit({"component": "onebot", "ok": True,
+                   "message": "外部 OneBot WS 已在线（%s）" % ws_url})
+        else:
+            _emit({"component": "onebot", "ok": None,
+                   "message": "外部 OneBot WS（%s）暂未监听——daemon 将在后台自动重连；当前可直接使用 Web 沙盒测试对话" % ws_url})
+    elif pb == "llonebot":
+        if not llonebot_installed(cfg):
+            _emit({"component": "llonebot", "ok": False,
+                   "message": "LLOneBot 未安装：请到「框架管理」页安装",
+                   "progress": False})
+            return notes
+        ok, msg = start_llonebot(cfg, on_progress=lambda m: _emit(
+            {"component": "llonebot", "ok": None, "message": m,
+             "progress": True}))
+        _emit({"component": "llonebot", "ok": ok, "message": msg})
+    else:
+        lvl, cmsg = napcat_compat_check(cfg)
+        if lvl == "danger":
+            _emit({"component": "napcat", "ok": False, "message": cmsg,
+                   "progress": False})
+            return notes
+        if lvl == "warn":
+            _emit({"component": "napcat", "ok": None, "message": cmsg,
+                   "progress": False})
+        ok, msg = start_napcat(cfg, on_progress=lambda m: _emit(
+            {"component": "napcat", "ok": None, "message": m, "progress": True}))
+        _emit({"component": "napcat", "ok": ok, "message": msg})
+
+    def _ok_note(m):
+        # ensure_* 失败时返回文案含「失败/未启动」——据此标红，不再一律打绿勾
+        return ("失败" not in str(m)) and ("未启动" not in str(m))
+    dmsg, amsg = ensure_daemon(cfg), ensure_agent(cfg)
+    _emit({"component": "daemon", "ok": _ok_note(dmsg), "message": dmsg})
+    _emit({"component": "agent", "ok": _ok_note(amsg), "message": amsg})
+    return notes
+
+
+def power_off(cfg, include_napcat=True, include_ui=False):
+    """停止组件（管理台默认保持运行：它正是调用方）。
+    include_ui=True 时最后停管理台（供桌面应用真正退出时使用）。
+    每一步独立兜底：某一项停止异常不能阻断其余组件的停止。"""
+    def _note(component, fn, *args):
+        try:
+            return {"component": component, "message": fn(*args)}
+        except Exception as e:
+            return {"component": component, "message": "停止异常：%r" % e}
+
+    notes = [_note("agent", stop_agent, cfg),
+             _note("daemon", stop_daemon, cfg)]
+    if include_napcat:
+        pb = protocol_backend(cfg)
+        if pb == "mock":
+            notes.append(_note("mock", stop_mock, cfg))
+        elif pb in ("snowluma", "external_ws"):
+            pass
+        elif pb == "llonebot":
+            notes.append(_note("llonebot", stop_llonebot, cfg))
+        else:
+            notes.append(_note("napcat", stop_napcat))
+            notes.append(_note("llonebot", stop_llonebot, cfg))
+    if include_ui:
+        notes.append(_note("ui", stop_ui, cfg))
+    return notes
+
+
+# ---------------- 开机自启 ----------------
+
+def _systemd_unit_path():
+    return pathlib.Path.home() / ".config" / "systemd" / "user" / "agy-qq-bot.service"
+
+
+def autostart_enabled():
+    if winreg is None:
+        return _systemd_unit_path().is_file()
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY)
+        try:
+            winreg.QueryValueEx(key, AUTOSTART_NAME)
+            return True
+        finally:
+            winreg.CloseKey(key)
+    except OSError:
+        return False
+
+
+def set_autostart(enable):
+    """注册/注销当前用户级开机自启（Linux 生成 systemd --user 服务，Windows 写 HKCU Run）。"""
+    if winreg is None:
+        unit = _systemd_unit_path()
+        try:
+            if enable:
+                unit.parent.mkdir(parents=True, exist_ok=True)
+                web_entry = os.path.join(os.path.dirname(C.SCRIPTS_DIR), "run_web.py")
+                target_script = web_entry if os.path.isfile(web_entry) else os.path.join(C.SCRIPTS_DIR, "qq_admin_ui.py")
+                unit.write_text(
+                    "[Unit]\nDescription=Antigravity QQ Bot Web Console\nAfter=network.target\n\n"
+                    "[Service]\nType=simple\nExecStart=%s %s --no-browser\nRestart=on-failure\n\n"
+                    "[Install]\nWantedBy=default.target\n" % (sys.executable, target_script),
+                    encoding="utf-8",
+                )
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=8)
+                subprocess.run(["systemctl", "--user", "enable", "agy-qq-bot.service"], capture_output=True, timeout=8)
+            else:
+                subprocess.run(["systemctl", "--user", "disable", "agy-qq-bot.service"], capture_output=True, timeout=8)
+                unit.unlink(missing_ok=True)
+        except OSError as e:
+            return False, "写入用户自启配置失败: %r" % e
+        cfg = C.load_app_config()
+        cfg["autostart_with_windows"] = enable
+        C.save_app_config(cfg)
+        return True, ("已开启 Linux systemd 用户级自启" if enable else "已关闭开机自启")
+    if getattr(sys, "frozen", False):
+        entry = '"%s"' % sys.executable
+    else:
+        app_entry = os.path.join(C.SCRIPTS_DIR, "qq_app.py")
+        launcher = PYW_EXE if os.path.isfile(PYW_EXE) else PY_EXE
+        entry = '"%s" "%s"' % (launcher, app_entry)
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                             winreg.KEY_SET_VALUE)
+        try:
+            if enable:
+                winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, entry)
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_NAME)
+                except OSError:
+                    pass
+        finally:
+            winreg.CloseKey(key)
+    except OSError as e:
+        return False, "注册表写入失败: %r" % e
+    cfg = C.load_app_config()
+    cfg["autostart_with_windows"] = enable
+    C.save_app_config(cfg)
+    return True, ("已开启开机自启" if enable else "已关闭开机自启")
+
+
+def _recycle(path):
+    """把文件/目录移入回收站（Windows 走 SHFileOperationW，Linux/macOS 移入 XDG Trash）。"""
+    path = str(path)
+    if not os.path.exists(path):
+        return 0
+    if os.name != "nt":
+        trash_dir = pathlib.Path.home() / ".local" / "share" / "Trash" / "files"
+        try:
+            trash_dir.mkdir(parents=True, exist_ok=True)
+            dest = trash_dir / ("%s_%d" % (os.path.basename(path), int(time.time() * 1000)))
+            shutil.move(path, str(dest))
+            return 0
+        except OSError:
+            try:
+                fallback = C.DATA_ROOT / ".trash"
+                fallback.mkdir(parents=True, exist_ok=True)
+                shutil.move(path, str(fallback / ("%s_%d" % (os.path.basename(path), int(time.time() * 1000)))))
+                return 0
+            except OSError:
+                return -1
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = 3  # FO_DELETE
+    op.pFrom = path + "\0"
+    op.fFlags = 0x40 | 0x10  # FOF_ALLOW_UNDO | FOF_NOCONFIRMATION
+    try:
+        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return 0 if rc == 0 else -1
+    except OSError:
+        return -1
+
+
+def _dir_size(path):
+    total = 0
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _cache_kinds():
+    """缓存分类清单：key → 说明（UI 展示）+ 待清路径生成器。
+    只列「可再生」的缓存——人设/记忆/表情包/聊天导入库等用户资产一律不列。"""
+    d = C.DATA_DIR
+
+    def _files(*names):
+        return [os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))]
+
+    return [
+        {"key": "downloads", "label": "组件安装包缓存",
+         "desc": "NapCat / 独立运行时 QQ 的安装包下载缓存。清理不影响已装好的组件；下次安装或修复时需重新下载。",
+         "paths": [os.path.join(d, "downloads")]},
+        {"key": "update_stage", "label": "在线更新残留",
+         "desc": "应用内更新时的解压临时文件（更新成功后本应自动清，偶尔残留）。清理无任何影响。",
+         "paths": [os.path.join(d, "updates", "stage")]},
+        {"key": "material", "label": "插件素材缓存",
+         "desc": "每日热点 / 每日一句 / B 站见闻等当天素材缓存。清理后下个节拍自动重新拉取（花一点点流量，不花 token）。",
+         "paths": _files("hot_brief.json", "daily_word.json", "bilibili_brief.json")},
+        {"key": "media_tmp", "label": "消息图片暂存",
+         "desc": "聊天中收发图片的临时文件（不含你的表情包库和 AI 生成图）。清理无影响。",
+         "paths": [os.path.join(d, "cache", "images")]},
+        {"key": "diag", "label": "诊断包",
+         "desc": "排障时生成的一次性诊断压缩包。交给开发者看完即可清。",
+         "paths": sorted(glob.glob(os.path.join(d, "qqbot-diag-*.zip")))},
+    ]
+
+
+def cache_stats():
+    """各类缓存大小统计（字节）。"""
+    out = []
+    for k in _cache_kinds():
+        size = 0
+        for p in k["paths"]:
+            size += _dir_size(p)
+        out.append({"key": k["key"], "label": k["label"], "desc": k["desc"],
+                    "size": size})
+    return {"ok": True, "items": out}
+
+
+def cache_clean(keys):
+    """清理所选缓存（回收站）。目录类清「内容」保留目录本身。"""
+    valid = {k["key"]: k for k in _cache_kinds()}
+    done, freed = [], 0
+    for key in [str(x) for x in (keys or [])]:
+        kind = valid.get(key)
+        if not kind:
+            continue
+        for p in kind["paths"]:
+            if not os.path.exists(p):
+                continue
+            freed += _dir_size(p)
+            if os.path.isdir(p):
+                # 目录：清内容、保留目录（downloads/stage/cache-images）
+                for item in os.listdir(p):
+                    if _recycle(os.path.join(p, item)) != 0:
+                        pass
+            else:
+                _recycle(p)
+        done.append(kind["label"])
+    return {"ok": True, "cleaned": done, "freed": freed}

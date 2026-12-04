@@ -1,0 +1,246 @@
+# ZCode QQ机器人 · 插件开发与上架指南
+
+任何人都可以给「ZCode QQ机器人」写插件并发布到插件市场。本文是完整的开发 → 本地测试 → 上架流程。
+
+## 一、插件长什么样
+
+一个插件就是一个文件夹，里面两个必需文件：
+
+```
+my_plugin/
+├── manifest.json    # 插件声明（名字/描述/设置项/分类/管理页）
+└── plugin.py        # 逻辑：register(api) 里挂钩子
+```
+
+### manifest.json
+
+```json
+{
+  "name": "my_plugin",
+  "title": "我的插件",
+  "description": "一句话描述（市场卡片上显示的）",
+  "default_enabled": false,
+  "category": "其他",
+  "settings": [
+    {"key": "city", "type": "text", "label": "城市", "default": ""},
+    {"key": "enabled_x", "type": "toggle", "label": "某功能开关", "default": false},
+    {"key": "interval", "type": "number", "label": "周期（分钟）", "default": 60, "min": 10, "max": 1440}
+  ],
+  "page": {"js": "myPageHtml", "data": "/api/my/status"}
+}
+```
+
+- `name`：仅小写字母/数字/下划线，2-32 位（也是安装目录名）
+- `default_enabled`：建议 `false`（涉及隐私/打扰的功能必须默认关）
+- `settings`：声明式设置项，自动出现在插件的设置页里，可省略
+- `cost_estimate`：**可选**，消耗预估声明（见下文「消耗预估」一节；不会增加消耗的插件完全不写）
+- `page`：进阶项，仅随宿主内置的插件可用（管理页渲染函数与数据端点都住在宿主 UI 里，第三方插件带不进来）。第三方插件用声明式 settings 就够
+- `ui.surfaces`：进阶项，把一块面板开进 ZCode 会话侧栏（见下文）
+
+**管理台开进 ZCode 侧栏（清单 `ui.surfaces` 字段）**：插件清单可声明 `ui.surfaces`，宿主会在 ZCode 会话侧栏里放一块该插件的面板——面板内容是插件自带 MCP 服务注册的 `ui://<插件>/<页>.html` 页面资源，与桌面应用同一套进程、同一份数据：
+
+```json
+"ui": {
+  "surfaces": [
+    {"id": "admin", "title": {"en": "QQ Bot", "zh-CN": "QQ 机器人"},
+     "server": "qq-bot", "resourceUri": "ui://qq-bot/panel.html",
+     "availability": "session"}
+  ]
+}
+```
+
+- `server` 指向插件自己声明的 MCP 服务，`resourceUri` 是该服务在 `resources/read` 里返回的页面资源；`availability: "session"` 表示随会话可用
+- 页面由宿主在隔离环境里渲染、握手完成后才显示；页面能调哪些接口仍由插件自己的开关与鉴权管（本插件的开关是设置页的「允许 ZCode 侧栏面板调用」，默认开，跨域只放行 ZCode 插件沙箱来源）
+- 参考实现：本仓库 `plugins/qq-bot/.zcode-plugin/plugin.json`（一块「QQ 机器人」面板，指向现有的 qq-bot MCP 服务）
+
+### 消耗预估（可选，推荐给会注入上下文的插件）
+
+机器人每条回复都有 token 消耗；如果你的插件会往每次回复的提示词里注入内容
+（参考知识、状态摘要、风格参考等），用户启用了它却看不到"多花了多少"，
+体验是断裂的。消耗预估让插件在「我的插件」列表和插件详情页显示一枚
+**「预计消耗 +N%」**徽标（多个插件自动汇总到列表顶部）。
+
+**原理（统一口径）**：
+- 增幅百分比 = 插件注入到**每次回复**的 token 数 ÷ 典型上下文基数（约 4500 token）× 100
+- 中文 token 估算 ≈ 字符数 / 1.7；只统计**每条回复都带**的固定注入部分
+  （注入内容随聊天变化时按典型值估）；一次性/偶发的调用（用户手动点一次
+  的总结、蒸馏）不算进徽标——在插件描述或页面里用文字说明即可
+- 徽标只是**估算辅助**，允许不精确；重要的是给用户一个量级感
+
+**接入方式（三步）**：
+1. manifest.json 加 `"cost_estimate": {"route": "estimate"}`（route 名自定）
+2. plugin.py 注册该 route：`api.route("estimate", lambda args: {"pct": 4.2})`，
+   返回 `{"pct": 数字}`（按插件当前配置动态算最准；静态值也行）
+3. 建议：route 同时返回 `note`（口径说明），并在插件设置页展示明细
+
+参考实现：`style_learn`（按学习群数量与特征长度动态估算 pct）。
+**不强制**：不注入上下文、或增加量可忽略的插件，完全不写这个字段。
+
+**分类规则（上架必读）**：manifest 的 `category` 必填，只能取以下枚举之一——
+`感知 / 娱乐 / 记忆 / 风格 / 工具`。插件市场和「我的插件」列表都按此分类分组筛选，
+选错分类（或缺失）会被归到「其他」并在市场上架时被退回。当前市场的分类分布：
+感知（每日一句、电脑状态、天气）、娱乐（B 站刷视频）、记忆（聊天记录导入、QQ/微信导入）、
+风格（中文去AI味、语音回复）、工具（飞书互通）。
+
+**插件自带设置页（page.js，v1.0.1+）**：插件包里可放一个 `page.js` 文件——宿主打开该插件
+设置页时会自动注入执行，manifest `page.js` 字段指向其中的函数名。这样**页面改版可以随插件
+zip 分发**（更新插件即更新页面，不必等应用发版）；数据端点仍走宿主稳定 API（`page.data`）。
+契约与内置页一致：函数接收预取 data、返回 HTML 字符串、不自写 #view；需要 DOM 后再填的用
+`setTimeout(fn,0)`。注意宿主只保证注入时机在调用页面函数之前，page.js 里不要放立即执行的
+副作用代码。
+
+**页面脚本运行在隔离的沙箱里（0.5.23+）**：page.js 不再进入管理台页面的全局作用域，而是
+在宿主生成的 `<iframe sandbox="allow-scripts">` 里执行，拿不到管理台的令牌和其它全局变量。
+沙箱里可以使用宿主提供的这几个同名函数：`api(path, opts)`、`esc()`、`toast(msg, ok)`、
+`dlgConfirm(opts)`（返回 Promise 的结果）、`plPage(name)`（重新渲染自己的插件页）、`head()`。
+其中 `api()` 只能调白名单里的路径——`/api/plugins/call`（请求体里的插件名会被强制为当前
+插件，调不到别的插件的路由）、`/api/friend-names`、`/api/pick-dir`；白名单外的路径一律被拒。
+另外不要自己写宿主的 `#view`——沙箱里也没有宿主的 `#view` 可写（页头用宿主给的 `head()` 拼
+进返回的 HTML 即可）。
+
+**setTimeout 必须在 `return` 之前调度（踩过两次的坑）**：写在 `return` 语句之后是死代码，
+永远不会执行——页面"首次打开动态区空白、切走再切回来才出现"就是它（0.4.11 voice_reply、
+0.4.17 hot_brief 都中过）。正确写法：
+
+```js
+function xxxPage(d){
+  const html='<div>...</div>';      // 先把 HTML 存变量
+  setTimeout(fillDynamic, 0);       // 再调度动态填充
+  return html;                      // 最后返回
+}
+```
+
+**page.js 变量命名（踩过的坑）**：这条主要影响沙箱开关关闭时的旧注入方式（page.js 与宿主
+页面在同一个全局作用域执行）——**禁止在顶层用 `let`/`const`/`class` 声明**——宿主已有同名
+绑定（如 `_VM`）时会抛 "Identifier has already been declared"，整个脚本一行都不执行，页面
+静默退回宿主内置版；插件升级重新注入时也会再次失败。顶层共享状态一律用 `var` + 带插件前缀
+的唯一名（如 `var __VRVM=null;`），或把实现包进 IIFE 只暴露页面函数。默认的沙箱模式下每个
+插件 page.js 有自己的独立作用域，多个插件之间的同名函数不再互相覆盖。
+
+**插件自定义端点 + 私有存储（v1.0.0+，第三方完整能力闭环）**：
+
+```python
+def register(api):
+    # 自定义端点：page.js 可调（见下方 JS 端调用方式）
+    api.route("my_method", lambda args: {"ok": True, "data": ...})
+    # 私有存储（持久化 JSON，插件专用，与设置面板无关）
+    api.store("my_key", {"any": "json"})
+    v = api.load("my_key", default={})
+```
+
+page.js 调自定义端点：
+
+```js
+const r = await api('/api/plugins/call', {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({name: 'my_plugin', method: 'my_method', args: {...}})
+});
+```
+
+**设置保存体验规矩（上架必读）**：
+
+所有插件设置必须让用户清楚知道"改完了到底存没存"。两种模式二选一，不能混用：
+
+- **声明式设置**（manifest.json `settings`）：改完**自动保存**，宿主会弹绿色 toast「✓ 已保存（即时生效）」——你不需要写任何保存代码，宿主全包
+- **自带 page.js 设置页**：必须提供明确的「**保存设置**」按钮，保存成功弹 toast 确认、失败弹 toast 告知原因。用户改完不需要猜"是自动存了还是要点保存"
+
+禁止：page.js 设置页改完不弹任何提示让用户猜、或声明式设置区额外加保存按钮（造成混乱）。
+
+宿主纯代理（UI → agent 转发到插件注册的 handler），**零宿主适配**——第三方插件的
+数据、接口、页面全在插件包里，装上即用、更新即新。
+
+**插件页硬规矩（宿主会校验）**：`page.js` 指向的函数必须是**同步纯函数**——接收宿主预取的 `data`（来自 `page.data` 端点）、**返回 HTML 字符串**。禁止在函数里自写 `#view`（会把宿主统一注入的页面头和「← 返回插件列表」按钮冲掉——每个插件页都必须能一键返回插件列表，这由宿主保证，插件不要自己碰）。返回 Promise 或 undefined 的页面会被宿主替换成错误提示；插入 DOM 后才能做的动态填充用 `setTimeout(fn, 0)`。
+
+### plugin.py
+
+```python
+# -*- coding: utf-8 -*-
+
+def register(api):
+    api.every(30, my_round)        # 周期任务：每 30 分钟至多跑一次（首拍立即跑）
+    api.inject_context(context)    # 给每轮对话注入一行上下文（返回 str 或 ""）
+
+def my_round(daemon):
+    ...                            # 周期逻辑（daemon 可查历史/发消息）
+
+def context(chat_type, chat_id):
+    return "现在外面在下雪"   # 返回空串则不注入
+```
+
+PluginAPI 提供：
+
+| 能力 | 写法 | 说明 |
+| --- | --- | --- |
+| 节流周期任务 | `api.every(30, fn)` | 每 30 分钟调一次 fn（首拍立即跑），注册时声明 |
+| 读自己的设置 | `api.setting("city", "")` | 用户在插件设置页改的值 |
+| 日志 | `api.log("...")` | 进运行日志页（AGENT_PLUGIN 前缀） |
+| 消息钩子 | `api.on_tick(fn)` | fn(daemon)，daemon 可发消息/查历史 |
+| 上下文注入 | `api.inject_context(fn)` | fn(chat_type, chat_id) → str |
+
+周期任务**必须**用 `api.every(minutes, fn)` 而不是在 tick 里自己算时间——它自带窗口节流与首拍立即执行。
+
+## 二、环境与安全红线
+
+- 运行环境是 Python 3.10+（发布版为冻结解释器），只用标准库 + 已随附的第三方库
+- 网络请求只用 `http.client`/`urllib` 且仅 https 公网；拒绝 localhost/内网/环回地址
+- 不写 `~/.zcode-qq-bot/` 之外的任何路径；不读其他插件的数据文件
+- API Key 一律走宿主的 Key 体系，插件代码与设置里**不得**出现密钥字面量
+- 涉及设备/隐私信息（读窗口、定位等）的功能：独立开关且默认关闭
+- 安装器会拒绝路径穿越（`../`）、绝对盘符写入口的 zip
+
+## 三、本地开发与测试
+
+1. Fork 并克隆本仓库；插件放 `plugins/qq-bot/scripts/plugins/<name>/`（内置目录）或 `~/.zcode-qq-bot/plugins/<name>/`（用户目录，同名覆盖内置的启停）
+2. 启动机器人 → 插件页能看到你的插件；改动 `plugin.py` 需重启大脑组件（启停与设置是热加载，代码不是）
+3. 用「插件页 → ⚙ 设置」验证 settings 读写；运行日志页看 `api.log` 输出
+4. 参考 `plugins/qq-bot/scripts/plugins/` 下的内置插件（weather 是最简范例，bili_scroll 展示了管理页/分享/LLM 调用的进阶用法）
+
+## 四、打包
+
+zip 结构必须是一层插件目录在根：
+
+```
+my_plugin.zip
+└── my_plugin/
+    ├── manifest.json
+    └── plugin.py
+```
+
+仓库内的**纯市场插件**源码放 `market/<name>/`（不进应用内置目录；例：bili_scroll）。内置插件源码在 `plugins/qq-bot/scripts/plugins/<name>/`（随应用打包，仅保留基础设施类）。
+
+打包示例（在插件上级目录）：
+
+```
+python -m zipfile -c my_plugin.zip my_plugin
+```
+
+同名安装=更新覆盖（用户装过的设置保留）。
+
+## 五、上架到插件市场
+
+市场清单与 zip 托管在本仓库 GitHub Release（tag：`plugins`）。**清单文件名带版本**（market-v2.json、market-v3.json…）：release 资产的 CDN 缓存近乎永久，clobber 同名清单更新后用户拿到的仍是旧字节——**清单内容有变必须换新文件名**（zip 同理，已在条目规则里要求）。流程：
+
+1. **提 PR**：把你的插件目录加到 `plugins/qq-bot/scripts/plugins/` 下（作为内置插件候选），或在 PR 里附上 zip 与说明；建议在 PR 描述里带上期望的市场条目（维护者会写进市场清单）：
+
+   ```json
+   {"name": "my_plugin", "title": "我的插件", "version": "1.0.0",
+    "zip": "https://github.com/Pigeon2333/zcode-qq-bot/releases/download/plugins/my_plugin-1.0.0.zip",
+    "category": "其他", "description": "一句话描述"}
+   ```
+
+   `zip` 是完整下载地址（发版后指向 `plugins` tag 的 release 资产）。文件名必须带版本号——市场下载走 CDN，同名文件更新后会被缓存，**更新时必须换文件名**
+2. 仓库维护者审核（安全红线 + 代码可读性），通过后把 zip 与更新后的 `plugins.json` 传到 `plugins` release，全网用户即可在插件市场看到并一键安装
+3. 发新版本：改代码 → bump `version` 与 `file` 里的版本号 → 再提 PR
+
+### 审核要点（提前自查，过审更快）
+
+- [ ] manifest 的 name/title/description 完整，default_enabled 合理（隐私类必须 false）
+- [ ] 周期任务用 api.every；tick 里不做重活
+- [ ] 无密钥、无内网地址、无数据目录之外的写入
+- [ ] 声明式 settings 都能即时生效（热加载）
+- [ ] 会注入上下文的插件声明了 cost_estimate（见「消耗预估」；非强制但建议）
+- [ ] 在干净数据目录（新装机器人）上验证过安装→启用→设置→卸载全流程
+
+## 六、许可
+
+本仓库采用 PolyForm Noncommercial 1.0.0（可修改、可分发修改版、禁止商用）。提交 PR 即表示你同意以同一许可发布你的插件代码。
