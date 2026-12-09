@@ -1,3 +1,37 @@
+# Web QQBot — 独立 Web 与 Docker 平台
+
+本次重构增加 Docker 平台运行模式、Web 登录会话、受限协议容器管理、通用 Agent 任务队列，以及 Anthropic Messages 适配。现有机器人、人设、记忆和沙盒功能继续复用。
+
+## Docker 快速开始
+
+安装 Docker Engine（Linux）或 Docker Desktop 的 Linux 容器模式（Windows），在本仓库目录执行：
+
+```sh
+docker compose up -d --build --wait
+docker compose exec -T app cat /data/ui_token
+```
+
+打开 `http://127.0.0.1:39765`，使用第二条命令在本机显示的管理员令牌登录。该令牌用于首次浏览器会话认证，请勿分享。默认运行 Mock 沙盒；接入真实 QQ 需要按协议部署文档配置并扫码。
+
+- [平台部署、数据迁移与恢复](docs/platform.md)
+- [NapCat / SnowLuma 与运行时控制器](docs/runtime.md)
+- [Codex / Claude Code、MCP / Skill 与 Anthropic API](docs/integrations.md)
+
+每个 Compose 项目运行一套完整机器人；部署多套时使用不同项目名、实例 ID、Web 端口和独立数据卷。页面中的协议容器管理控制当前机器人对应的协议端。
+
+```sh
+python -m unittest discover -s tests -p "test_*.py" -v
+python tests/test_e2e.py
+```
+
+仓库附带 Windows/Linux 测试与 Docker 构建工作流。具体实机验收状态以交付报告为准；Mock 测试不代表真实 QQ 登录或付费模型已验证。
+
+---
+
+## 旧版使用说明
+
+以下保留原有本机启动、Antigravity 插件和功能介绍；Docker 平台部署优先参考上面的新文档。
+
 # AGY QQ Bot — 跨平台 Web 应用 & Antigravity 插件版 AI QQ 机器人
 
 基于 [Pigeon2333/zcode-qq-bot](https://github.com/Pigeon2333/zcode-qq-bot) 深度移植与增强的跨平台（Linux / macOS / Windows）自治 QQ 机器人。既可作为**零外部依赖的独立 Web 应用**直接在浏览器运行管理，也可作为 **Google Antigravity 插件**通过侧栏面板与 MCP 工具双向协同。

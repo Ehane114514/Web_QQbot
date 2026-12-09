@@ -1,0 +1,37 @@
+name: web-qqbot
+
+services:
+  app:
+    build: .
+    image: ${QQBOT_IMAGE:-web-qqbot:local}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${QQBOT_BIND_IP:-127.0.0.1}:${QQBOT_WEB_PORT:-39765}:39765"
+    volumes:
+      - data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      QQBOT_INSTANCE_ID: ${QQBOT_INSTANCE_ID:-default}
+      QQBOT_PROTOCOL_BACKEND: ${QQBOT_PROTOCOL_BACKEND:-}
+      QQBOT_ONEBOT_WS_URL: ${QQBOT_ONEBOT_WS_URL:-}
+      QQBOT_ONEBOT_TOKEN: ${QQBOT_ONEBOT_TOKEN:-}
+      QQBOT_SECURE_COOKIE: ${QQBOT_SECURE_COOKIE:-0}
+      QQBOT_TASK_ADMIN_TOKEN: ${QQBOT_TASK_ADMIN_TOKEN:-}
+      QQBOT_TASK_READ_TOKEN: ${QQBOT_TASK_READ_TOKEN:-}
+      QQBOT_CONNECTOR_TOKEN: ${QQBOT_CONNECTOR_TOKEN:-}
+      QQBOT_MESSAGES_API_KEY: ${QQBOT_MESSAGES_API_KEY:-}
+      QQBOT_MESSAGES_MODELS: ${QQBOT_MESSAGES_MODELS:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
+      ANTHROPIC_VERSION: ${ANTHROPIC_VERSION:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+volumes:
+  data:

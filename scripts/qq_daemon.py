@@ -15,15 +15,14 @@
     因此本文件不包含任何文件写入操作，天然无路径穿越与数据破坏面。
   - 发送图片仅接受位于约定数据目录（~/.agy-qq-bot 下 cache/images、stickers）
     内的图片文件（resolve_media_file 白名单校验，防本机进程借接口外传任意文件）。
-  - WS 握手校验 101 状态与 Upgrade 头；Sec-WebSocket-Accept 值校验（RFC 6455 要求
-    基于 SHA-1 的握手校验算法）在本地回环/受信内网目标场景下无实际防护价值，故跳过，
-    wss 场景由 TLS 提供信道保护。
+  - WS 握手按 RFC 6455 校验，wss 使用系统证书校验。
 
 用法：python qq_daemon.py [--ws-url ws://127.0.0.1:3001] [--port 39763] [--token xxx]
 """
 
 import argparse
 import base64
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -48,6 +47,9 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 MEDIA_SUBDIRS = ("cache/images", "images", "stickers")  # 允许发送的图片所在数据目录子集（images=AI生成图）
 AUDIO_SUBDIRS = ("cache/tts",)  # 允许发送的语音文件（TTS 引擎输出目录）
 AUDIO_EXTS = {".mp3", ".wav", ".silk", ".amr", ".m4a"}
+WS_FRAME_LIMIT = 16 * 1024 * 1024
+# Base64 expands data by 4/3. Leave room for the surrounding OneBot JSON.
+ONEBOT_MEDIA_LIMIT = 11 * 1024 * 1024
 # 图文合并·历史回捞的续接/指代词：触发的纯文字条自身无图时，命中这些词
 # 说明对话正围着一张最近的图转（图在更早几条里），回看 5 分钟内最近带图
 # 消息并入视觉输入。刻意不含"什么/啥"这类过于泛化的词，防误配；也刻意
@@ -327,26 +329,46 @@ class WSClient:
         self.refresh_token()
         p = urllib.parse.urlsplit(self.url)
         if p.scheme not in ("ws", "wss"):
-            raise ValueError("ws_url 必须是 ws:// 或 wss://，当前: %s" % self.url)
-        host = p.hostname or "127.0.0.1"
+            raise ValueError("ws_url 必须是 ws:// 或 wss://")
+        host = p.hostname
+        if not host or p.username is not None or p.password is not None or p.fragment:
+            raise ValueError("OneBot WebSocket URL 不允许缺少主机、携带用户信息或片段")
         port = p.port or (443 if p.scheme == "wss" else 80)
         raw = socket.create_connection((host, port), timeout=10)
-        if p.scheme == "wss":
-            ctx = ssl.create_default_context()
-            raw = ctx.wrap_socket(raw, server_hostname=host)
+        try:
+            if p.scheme == "wss":
+                ctx = ssl.create_default_context()
+                raw = ctx.wrap_socket(raw, server_hostname=host)
+            leftover = self._handshake(raw, p, host, port)
+        except BaseException:
+            raw.close()
+            raise
+        if self._stop.is_set():
+            raw.close()
+            raise ConnectionError("stopping")
+        self.sock = raw
+        self.connected = True
+        self._initial_buf = leftover
+        self.on_status("connected", "%s://%s:%d" % (p.scheme, host, port))
+
+    def _handshake(self, raw, p, host, port):
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = p.path or "/"
         if p.query:
             path += "?" + p.query
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in path):
+            raise ValueError("OneBot WebSocket URL 路径需要进行 URL 编码")
         headers = [
             "GET %s HTTP/1.1" % path,
-            "Host: %s:%d" % (host, port),
+            "Host: %s:%d" % (("[%s]" % host) if ":" in host else host, port),
             "Upgrade: websocket",
             "Connection: Upgrade",
             "Sec-WebSocket-Key: %s" % key,
             "Sec-WebSocket-Version: 13",
         ]
         if self.token:
+            if any(ord(ch) < 33 or ord(ch) > 126 for ch in self.token):
+                raise ValueError("OneBot WebSocket 令牌含有非法字符")
             headers.append("Authorization: Bearer %s" % self.token)
         raw.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
         resp = b""
@@ -358,45 +380,67 @@ class WSClient:
             if len(resp) > 65536:
                 raise ConnectionError("握手响应过大")
         head, _, leftover = resp.partition(b"\r\n\r\n")
-        head_text = head.decode("latin-1")
-        status_line = head_text.split("\r\n", 1)[0]
-        if " 101 " not in status_line:
-            raise ConnectionError("WS 握手被拒绝: %s" % status_line)
-        if "upgrade: websocket" not in head_text.lower():
-            raise ConnectionError("WS 握手响应缺少 Upgrade 头")
-        # RFC 6455 另要求校验 Sec-WebSocket-Accept（SHA-1 派生值）；本实现面向
-        # 本机回环/受信内网服务端，仅校验 101+Upgrade（见文件头设计说明）。
-        self.sock = raw
-        self.connected = True
-        self._initial_buf = leftover
-        self.on_status("connected", self.url)
+        status_line, *header_lines = head.decode("latin-1").split("\r\n")
+        status = status_line.split()
+        if len(status) < 2 or status[0] != "HTTP/1.1" or status[1] != "101":
+            code = status[1] if len(status) > 1 and status[1].isdigit() else "invalid"
+            raise ConnectionError("WS 握手被拒绝: %s" % code)
+        response_headers = {}
+        for line in header_lines:
+            name, sep, value = line.partition(":")
+            if not sep:
+                raise ConnectionError("WS 握手响应头无效")
+            response_headers.setdefault(name.lower(), []).append(value.strip())
+        for name, expected in (("upgrade", "websocket"), ("connection", "upgrade")):
+            values = [part.strip().lower() for item in response_headers.get(name, [])
+                      for part in item.split(",")]
+            if expected not in values:
+                raise ConnectionError("WS 握手响应缺少 %s 头" % name)
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if response_headers.get("sec-websocket-accept") != [expected_accept]:
+            raise ConnectionError("WS 握手响应 Sec-WebSocket-Accept 无效")
+        return leftover
 
     def _read_exact(self, n):
-        buf = self._initial_buf
-        self._initial_buf = b""
+        buf = bytearray(self._initial_buf[:n])
+        self._initial_buf = self._initial_buf[n:]
         while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+            try:
+                chunk = self.sock.recv(n - len(buf))
+            except socket.timeout as exc:
+                if buf:
+                    raise ConnectionError("WS 在分帧中途超时") from exc
+                raise
             if not chunk:
                 raise ConnectionError("连接断开")
-            buf += chunk
-        return buf
+            buf.extend(chunk)
+        return bytes(buf)
 
     def _recv_frame(self):
         b1, b2 = self._read_exact(2)
+        try:
+            return self._read_frame_body(b1, b2)
+        except socket.timeout as exc:
+            raise ConnectionError("WS 在分帧中途超时") from exc
+
+    def _read_frame_body(self, b1, b2):
         fin = bool(b1 & 0x80)
         opcode = b1 & 0x0F
         masked = bool(b2 & 0x80)
         length = b2 & 0x7F
+        if b1 & 0x70 or masked or opcode not in (0, 1, 2, 8, 9, 10):
+            raise ConnectionError("WS 服务端帧无效")
+        if opcode >= 8 and (not fin or length > 125):
+            raise ConnectionError("WS 控制帧无效")
         if length == 126:
             length = int.from_bytes(self._read_exact(2), "big")
         elif length == 127:
             length = int.from_bytes(self._read_exact(8), "big")
-        if length > 16 * 1024 * 1024:
+        if length > WS_FRAME_LIMIT:
             raise ConnectionError("帧过大(%d)" % length)
-        mask = self._read_exact(4) if masked else None
         payload = self._read_exact(length) if length else b""
-        if mask:
-            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         return fin, opcode, payload
 
     def _send_frame(self, opcode, payload):
@@ -426,7 +470,8 @@ class WSClient:
     def recv_message(self):
         """聚合分片返回一条消息（text），自动应答 ping，空闲时主动探活。"""
         parts = []
-        last_active = time.time()
+        total = 0
+        awaiting_pong = False
         while True:
             if self._stop.is_set():
                 raise ConnectionError("stopping")
@@ -435,12 +480,13 @@ class WSClient:
             self.sock.settimeout(max(1.0, self.idle_timeout))
             try:
                 fin, opcode, payload = self._recv_frame()
-                last_active = time.time()
             except socket.timeout:
-                if time.time() - last_active >= self.idle_timeout:
-                    self.send_ping()
-                    last_active = time.time()
+                if awaiting_pong:
+                    raise ConnectionError("OneBot WebSocket 心跳超时")
+                self.send_ping()
+                awaiting_pong = True
                 continue
+            awaiting_pong = False
             if opcode == 0x8:
                 raise ConnectionError("对端关闭连接")
             if opcode == 0x9:
@@ -450,25 +496,28 @@ class WSClient:
                 continue
             if opcode in (0x0, 0x1, 0x2):
                 if opcode != 0x0:
+                    if parts:
+                        raise ConnectionError("WS 收到未结束分片中的新消息")
                     parts = [payload]
+                    total = len(payload)
                 else:
+                    if not parts:
+                        raise ConnectionError("WS 收到缺少起始帧的分片")
                     parts.append(payload)
+                    total += len(payload)
+                if total > WS_FRAME_LIMIT:
+                    raise ConnectionError("WS 消息过大")
                 if fin:
                     return b"".join(parts).decode("utf-8", "replace")
 
     def close(self):
         self._stop.set()
-        self.connected = False
         try:
-            if self.sock:
+            if self.connected and self.sock:
                 self._send_frame(0x8, (1000).to_bytes(2, "big"))
         except OSError:
             pass
-        try:
-            if self.sock:
-                self.sock.close()
-        except OSError:
-            pass
+        self.reset()
 
     def reset(self):
         """硬复位：断开当前 socket（不置 _stop），让 run_forever 走重连。
@@ -848,6 +897,7 @@ class Daemon:
         self._observe = []       # 观察队列（全量消息环形；/observe 端点按 seq 增量拉）
         self._obs_seq = 0
         self.login = {"user_id": None, "nickname": ""}
+        self.onebot_capabilities = {}
         self._wl_cache = None
         self._wl_sig = object()  # 首次必加载（与 None/任何 sig 不等）
         self._wl_last_good = None  # 最近一次从文件成功读到的白名单（文件坏了沿用）
@@ -893,19 +943,21 @@ class Daemon:
         self._owner_qq_val = ""
         self._peer_talk = {}    # 群友对话中标记：chat_id → 最后一次群友间@/引用的时间
         self._out_dedup = {}    # 出站去重："chat_key\norm_text" → ts（防任何机制重发同文）
+        self._incoming_message_ids = {}
         self.ws_last_ok = time.time()  # 动作通道最近一次成功响应
         self._group_names = None       # {group_id: group_name} 缓存
         self._group_names_ts = 0.0
         self._friend_names = None      # {qq: nickname} 缓存
         self._friend_names_ts = 0.0
         import qq_common as _qc
+        deployment_token = os.environ.get("QQBOT_ONEBOT_TOKEN", "").strip()
         self.ws = WSClient(
-            ws_url, token,
+            ws_url, deployment_token or token,
             on_event=self._dispatch_ws_event,
             on_status=self._on_ws_status,
             idle_timeout=int(self.cfg.get("ws_idle_timeout", 120)),
-            token_file=os.path.join(_qc.DATA_DIR, "ws_token"),
-            on_401=self._sync_ws_token,
+            token_file=None if deployment_token else os.path.join(_qc.DATA_DIR, "ws_token"),
+            on_401=None if deployment_token else self._sync_ws_token,
         )
         self._tok_sync_ts = 0.0  # 401 → 请求管理台同步 token 的节流
         self._ws_recv_thread = None  # WS 接收线程（start_recv_thread 登记供巡检）
@@ -931,15 +983,40 @@ class Daemon:
             if post_type == "message_sent":
                 self._record_outgoing_echo(ev)
             elif post_type == "message":
-                self._handle_message_event(ev)
+                if self._accept_message_id(ev):
+                    self._handle_message_event(ev)
         except Exception as e:
             out("AGENT_LOG {\"msg\": \"event_error\", \"detail\": %s}" % json.dumps(repr(e)))
+
+    def _accept_message_id(self, ev):
+        message_id = ev.get("message_id")
+        if not isinstance(message_id, (int, str)) or message_id == "":
+            return True
+        key = (str(ev.get("self_id") or ""), str(ev.get("message_type") or ""),
+               str(ev.get("group_id") or ev.get("user_id") or ""), str(message_id))
+        now = time.monotonic()
+        with self.lock:
+            entries = self._incoming_message_ids
+            while entries:
+                oldest = next(iter(entries))
+                if len(entries) < 4096 and now - entries[oldest] < 300:
+                    break
+                del entries[oldest]
+            if key in entries:
+                return False
+            entries[key] = now
+            return True
 
     def _on_ws_status(self, st, detail):
         out("AGENT_LOG {\"msg\": \"ws_%s\", \"detail\": %s}" % (st, json.dumps(str(detail), ensure_ascii=False)))
         if st == "connected":
             self.ws_last_ok = time.time()  # 新连接先记活，探活随后接管
             threading.Thread(target=self._query_login, daemon=True).start()
+            threading.Thread(target=self._query_capabilities, args=(self.ws.sock,), daemon=True).start()
+        elif st == "disconnected":
+            with self.lock:
+                self.login = {"user_id": None, "nickname": ""}
+                self.onebot_capabilities = {}
 
     def _sync_ws_token(self):
         """WS 401 时请管理台同步 token（采纳 NapCat 侧新值写回 ws_token）。
@@ -971,12 +1048,17 @@ class Daemon:
                 % json.dumps(repr(e), ensure_ascii=False))
 
     def _query_login(self):
+        connection = self.ws.sock
         for _ in range(5):
-            if self.stop_flag.is_set():
+            if self.stop_flag.is_set() or not self.ws.connected or self.ws.sock is not connection:
                 return
             try:
                 data = self._call_action("get_login_info", {}, timeout=8)
+                if not isinstance(data, dict) or not data.get("user_id"):
+                    raise RuntimeError("QQ 尚未登录")
                 with self.lock:
+                    if not self.ws.connected or self.ws.sock is not connection:
+                        return
                     self.login = {"user_id": data.get("user_id"), "nickname": data.get("nickname", "")}
                 out("AGENT_LOG {\"msg\": \"login\", \"nickname\": %s, \"user_id\": %s}"
                     % (json.dumps(self.login["nickname"], ensure_ascii=False), self.login["user_id"]))
@@ -988,6 +1070,25 @@ class Daemon:
                 return
             except Exception:
                 time.sleep(2)
+
+    def _query_capabilities(self, connection):
+        data = {}
+        for action, field in (("get_version_info", "version"), ("can_send_image", "image"),
+                              ("can_send_record", "record")):
+            if self.ws.sock is not connection or not self.ws.connected:
+                return
+            try:
+                result = self._call_action(action, {}, timeout=3)
+                if field == "version":
+                    data[field] = {key: str(result[key])[:100] for key in
+                                   ("app_name", "app_version", "protocol_version") if result.get(key)}
+                elif isinstance(result.get("yes"), bool):
+                    data[field] = result["yes"]
+            except (AttributeError, OSError, RuntimeError):
+                continue
+        with self.lock:
+            if self.ws.sock is connection and self.ws.connected:
+                self.onebot_capabilities = data
 
     # ---------- 收消息 ----------
 
@@ -2569,8 +2670,9 @@ class Daemon:
         s = str(p or "").strip()
         if not s:
             return ""
-        if os.path.isfile(s):
-            return s
+        deploy_external = bool(os.environ.get("QQBOT_ONEBOT_WS_URL"))
+        if not deploy_external and os.path.isfile(s):
+            return os.path.realpath(s)
         sl_root = os.path.join(DATA_DIR, "snowluma")
         mappings = (
             ("/app/data/", os.path.join(sl_root, "data") + os.sep),
@@ -2579,8 +2681,12 @@ class Daemon:
         )
         for c_pref, h_pref in mappings:
             if s.startswith(c_pref):
-                cand = h_pref + s[len(c_pref):].replace("/", os.sep)
-                if os.path.isfile(cand):
+                cand = os.path.realpath(h_pref + s[len(c_pref):].replace("/", os.sep))
+                try:
+                    inside = os.path.commonpath((os.path.realpath(h_pref), cand)) == os.path.realpath(h_pref)
+                except ValueError:
+                    inside = False
+                if inside and os.path.isfile(cand):
                     return cand
         return ""
 
@@ -2591,13 +2697,13 @@ class Daemon:
         pb = str(cfg.get("protocol_backend") or "").strip().lower()
         use_b64 = (mode == "base64") or (mode == "auto" and (pb in ("snowluma", "external_ws") or os.name != "nt"))
         if use_b64 and pb != "mock":
-            try:
-                sz = os.path.getsize(local_path)
-                if 0 < sz <= 16 * 1024 * 1024:
-                    with open(local_path, "rb") as f:
-                        return "base64://" + base64.b64encode(f.read()).decode("ascii")
-            except OSError:
-                pass
+            with open(local_path, "rb") as f:
+                data = f.read(ONEBOT_MEDIA_LIMIT + 1)
+            if not data:
+                raise ValueError("OneBot 媒体文件为空")
+            if len(data) > ONEBOT_MEDIA_LIMIT:
+                raise ValueError("OneBot 媒体超过跨容器传输上限（11 MiB）")
+            return "base64://" + base64.b64encode(data).decode("ascii")
         p_norm = local_path.replace("\\", "/")
         return ("file://" + p_norm) if p_norm.startswith("/") else ("file:///" + p_norm)
 
@@ -3113,11 +3219,15 @@ class Daemon:
         if job.get("reply_to"):
             segs.append({"type": "reply", "data": {"id": job["reply_to"]}})
         if job["kind"] == "image":
+            if self.onebot_capabilities.get("image") is False:
+                raise RuntimeError("当前 OneBot 实现不支持发送图片")
             file_uri = self._encode_media_uri(job["file"])
             segs.append({"type": "image", "data": {"file": file_uri}})
             if job.get("text"):
                 segs.append({"type": "text", "data": {"text": job["text"]}})
         elif job["kind"] == "record":
+            if self.onebot_capabilities.get("record") is False:
+                raise RuntimeError("当前 OneBot 实现不支持发送语音")
             file_uri = self._encode_media_uri(job["file"])
             segs.append({"type": "record", "data": {"file": file_uri}})
         else:
@@ -3130,6 +3240,8 @@ class Daemon:
             data = self._call_action(action, params)
             mid = str((data or {}).get("message_id", ""))
         else:
+            if os.environ.get("QQBOT_ONEBOT_WS_URL") and load_app_config().get("protocol_backend") != "mock":
+                raise ConnectionError("OneBot 尚未连接，消息未发送")
             # 外部 OneBot WS 尚未连接（如纯 Web 沙盒联调阶段）：本地记录到内存历史供沙盒回显
             mid = "sandbox_" + uuid.uuid4().hex[:8]
             out("SANDBOX_LOCAL_DELIVER chat=%s/%s kind=%s" % (chat_type, chat_id, job["kind"]))
@@ -3188,6 +3300,7 @@ class Daemon:
             # 动作通道探活：120s 内无成功响应 = 半死（探活独立于消息流量）
             "ws_alive": bool(last_ok) and (now_ts() - last_ok) < 120,
             "login": self.login,
+            "onebot_capabilities": self.onebot_capabilities,
             "inbox_pending": len(self.inbox),
             "stats": self.stats,
             # 群白名单状态（S20）：file 正常读文件 / default_all 没有配置文件、

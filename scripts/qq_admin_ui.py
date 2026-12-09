@@ -34,6 +34,8 @@ import qq_common as C
 import qq_evolved
 import qq_memory
 import qq_services as S
+if C.PLATFORM_MODE:
+    import qq_platform as platform
 
 DATA_DIR = C.DATA_DIR
 TOKEN_PATH = os.path.join(DATA_DIR, "token")
@@ -569,6 +571,22 @@ textarea{width:100%;min-height:260px;background:var(--input);color:var(--fg);bor
 textarea:focus,input:focus,select:focus{outline:2px solid var(--line2);border-color:var(--fg-strong)}
 input,select{background:var(--input);color:var(--fg);border:1px solid var(--line2);border-radius:7px;padding:6px 10px;font-family:inherit;font-size:13.5px}
 input:focus{background:var(--input-focused)}
+.key-list{display:grid;gap:10px;margin-top:16px}
+.key-entry{min-width:0;border:1px solid var(--line);border-radius:8px;padding:12px}
+.key-heading,.key-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.key-heading{margin-bottom:10px}
+.key-heading .mono,.key-url{min-width:0;overflow-wrap:anywhere}
+.key-url{margin-top:8px}
+.key-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:10px 12px}
+.key-field{display:grid;align-content:start;min-width:0;gap:4px;font-size:13px}
+.key-field>input,.key-field>select{width:100%;min-width:0}
+.key-advanced{margin-top:10px}
+.key-advanced>summary{width:fit-content;cursor:pointer}
+.key-advanced>.key-fields{margin-top:8px}
+.key-actions{margin-top:10px}
+.key-actions>button.act{margin-top:0}
+.key-gateway{border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+.key-gateway>.key-field{max-width:420px;margin-bottom:8px}
 /* checkbox 自绘（appearance:none）：box-sizing:border-box 全局下显式 content-box +
    清掉通用 input 的 padding 继承，保证任何上下文里都是精确正方形 */
 input[type=checkbox]{appearance:none;-webkit-appearance:none;box-sizing:content-box;width:16px;height:16px;padding:0;border:1.5px solid #cbd5e1;border-radius:4px;background:var(--input);vertical-align:-3px;cursor:pointer;position:relative;flex:none;margin:0;outline:none}
@@ -668,6 +686,7 @@ select.mini,input.mini{padding:4px 8px;font-size:12.5px}
   <button data-t="status" class="on">状态</button>
   <button data-t="sandbox">沙盒试聊</button>
   <button data-t="backend">框架管理</button>
+  __PLATFORM_NAV__
   <button data-t="runlog">运行日志</button>
   <button data-t="models">模型管理</button>
   <button data-t="groups">群消息</button>
@@ -695,10 +714,11 @@ select.mini,input.mini{padding:4px 8px;font-size:12.5px}
 <div id="toast"></div>
 <div id="splash"><div class="mark"><img src="/app-icon.png" alt="" draggable="false" onerror="this.style.display='none'"></div><div class="nm">AGY QQ机器人</div><div class="bar"><i></i></div><div class="k" id="splash-step" style="font-size:12.5px;letter-spacing:.3px;min-height:18px"></div></div>
 <script>
+const PLATFORM_MODE='__PLATFORM_MODE__'==='1';
 const $=s=>document.querySelector(s);
 let TAB='status';
 let _sbxTimer=null;
-const TITLES={status:'状态',sandbox:'沙盒试聊（免 QQ 在线调试）',backend:'框架管理',runlog:'运行日志',models:'模型管理',groups:'群消息',gadmin:'群管理',private:'私聊消息',voice:'语音消息',persona:'人设与风格',style:'人设与风格',memory:'记忆',stickers:'表情包',devctrl:'设备操控',mcp:'MCP 服务',zcode:'Antigravity 联动',plugins:'插件',settings:'设置',about:'关于'};
+const TITLES={status:'状态',platform:'实例与容器',sandbox:'沙盒试聊（免 QQ 在线调试）',backend:'框架管理',runlog:'运行日志',models:'模型管理',groups:'群消息',gadmin:'群管理',private:'私聊消息',voice:'语音消息',persona:'人设与风格',style:'人设与风格',memory:'记忆',stickers:'表情包',devctrl:'设备操控',mcp:'MCP 服务',zcode:'Antigravity 联动',plugins:'插件',settings:'设置',about:'关于'};
 // 人设与风格合并页的子tab（persona=人设 / style=风格卡；数据与功能不变）
 var __PS_TAB='persona';
 function __psTabBar(){return '<div style="display:flex;gap:8px;margin-bottom:10px">'
@@ -756,7 +776,9 @@ function uiShowUnlock(){
 async function api(p,opts){
  if(!UI_TOKEN){uiShowUnlock();throw new Error('locked')}
  opts=opts||{};opts.headers=Object.assign({},opts.headers||{},{'X-UI-Token':UI_TOKEN});
- const r=await fetch(p,opts);return r.json()}
+ const r=await fetch(p,opts);
+ if(r.status===401&&UI_TOKEN==='qqbot-platform-session'){location.replace('/');throw new Error('登录已过期')}
+ return r.json()}
 /* ---- 开屏预热 + 页面错误上报 ----
    _PW：开屏动画期间真加载的数据（url→json），首个消费者取走即删——
    进应用后对应页面不再重复请求（本地插件列表/语音元信息这类原本每次
@@ -793,7 +815,85 @@ function dirtyOn(el,btnId){el.classList.add('dirty');const b=document.getElement
 function dirtyOff(btnId){const b=document.getElementById(btnId);if(b)b.disabled=true;document.querySelectorAll('textarea.dirty,input.dirty').forEach(x=>x.classList.remove('dirty'))}
 async function dirtyGuard(){const d=document.querySelector('textarea.dirty,input.dirty');if(!d)return true;
  return await dlgConfirm({title:'有未保存的修改',body:'当前有未保存的修改（蓝色边框标记），离开将丢失。确定离开？',okText:'放弃修改',danger:true})}
-async function load(){try{if(TAB==='status')await vStatus();else if(TAB==='sandbox')await vSandbox();else if(TAB==='backend')await vBackend();else if(TAB==='runlog')await vRunlog();else if(TAB==='models')await vModels();else if(TAB==='groups')await vGroups();else if(TAB==='gadmin')await vGroupAdmin();else if(TAB==='private')await vPrivate();else if(TAB==='voice')await vVoice();else if(TAB==='persona')await vPersonas();else if(TAB==='style'){__PS_TAB='style';TAB='persona';await vPersonas();}else if(TAB==='memory')await vMemory();else if(TAB==='stickers')await vStickers();else if(TAB==='devctrl')await vDevCtrl();else if(TAB==='mcp')await vMcp();else if(TAB==='zcode')await vZcode();else if(TAB==='plugins')await vPlugins();else if(TAB==='settings'){await vSettings();cacheReload();}else if(TAB==='about')await vAbout();}catch(e){$('#view').innerHTML='<div class="card">加载失败: '+esc(e)+'</div>'}}
+async function load(){try{if(TAB==='status')await vStatus();else if(TAB==='platform')await vPlatform();else if(TAB==='sandbox')await vSandbox();else if(TAB==='backend')await vBackend();else if(TAB==='runlog')await vRunlog();else if(TAB==='models')await vModels();else if(TAB==='groups')await vGroups();else if(TAB==='gadmin')await vGroupAdmin();else if(TAB==='private')await vPrivate();else if(TAB==='voice')await vVoice();else if(TAB==='persona')await vPersonas();else if(TAB==='style'){__PS_TAB='style';TAB='persona';await vPersonas();}else if(TAB==='memory')await vMemory();else if(TAB==='stickers')await vStickers();else if(TAB==='devctrl')await vDevCtrl();else if(TAB==='mcp')await vMcp();else if(TAB==='zcode')await vZcode();else if(TAB==='plugins')await vPlugins();else if(TAB==='settings'){await vSettings();cacheReload();}else if(TAB==='about')await vAbout();}catch(e){$('#view').innerHTML='<div class="card">加载失败: '+esc(e)+'</div>'}}
+
+async function vPlatform(){
+ const [instance,runtime,queue]=await Promise.all([
+  api('/api/v1/platform/instance'),api('/api/v1/platform/runtime'),api('/api/v1/platform/tasks')]);
+ if(TAB!=='platform')return;
+ const serviceStatus=instance.desired_running===false
+  ?(instance.ok?'机器人已停止，管理台运行中':'正在停止机器人')
+  :(instance.ok?'机器人服务就绪':'等待机器人服务就绪');
+ $('#headline').textContent=serviceStatus;
+ const rows=Object.entries(instance.components||{}).map(([name,info])=>
+  '<tr><td>'+esc(name)+'</td><td>'+esc(info.state)+'</td></tr>').join('');
+ const tasks=(queue.tasks||[]).map(task=>{
+  const id=esc(task.id);
+  const approve=task.status==='pending_approval'
+   ? '<button class="act" data-task="'+id+'" data-action="approve">批准</button>':'';
+  const cancel=['pending_approval','queued','claimed','running'].includes(task.status)
+   ? '<button class="act ghost" data-task="'+id+'" data-action="cancel">取消</button>':'';
+  return '<details><summary>'+esc(task.agent)+' / '+esc(task.workspace_id)+' · '+esc(task.status)
+   +'</summary><p>提交者 '+esc(task.requester)+'</p><pre style="white-space:pre-wrap">'+esc(task.payload)+'</pre>'
+   +(task.result?'<p>结果</p><pre style="white-space:pre-wrap">'+esc(task.result)+'</pre>':'')
+   +approve+cancel+'</details>';
+ }).join('');
+ const link=(url,label)=>{
+  if(!url)return '';
+  try{const u=new URL(url);if(!['http:','https:'].includes(u.protocol))return '';
+   return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+label+'</a>';
+  }catch{return ''}
+ };
+ $('#view').innerHTML=head('查看当前机器人与 Linux QQ 协议容器')
+  +'<section class="card"><h3>机器人实例 '+esc(instance.instance_id)+'</h3>'
+  +'<p>协议后端 '+esc(instance.backend||'初始化中')+' · '+serviceStatus+'</p>'
+  +'<table>'+rows+'</table><p id="platform-service-result" role="status"></p><button class="act" onclick="platformPower(\'start\')">启动机器人</button>'
+  +'<button class="act ghost" onclick="platformPower(\'stop\')">停止机器人</button>'
+  +'<button class="act ghost" onclick="platformPower(\'restart\')">重启机器人</button>'
+  +'<button class="act ghost" onclick="vPlatform()">刷新</button></section>'
+  +'<section class="card"><h3>Linux QQ 协议容器</h3><p>'+esc(runtime.error||runtime.status||'未创建')+'</p>'
+  +(runtime.enabled?'<label>后端 <select id="runtime-backend"><option value="napcat">NapCat</option><option value="snowluma"'
+    +(runtime.backend==='snowluma'?' selected':'')+'>SnowLuma</option></select></label>'
+    +'<button class="act" onclick="platformRuntime(\'start\')">启动容器</button>'
+    +'<button class="act ghost" onclick="platformRuntime(\'stop\')">停止容器</button>'
+    +'<button class="act ghost" onclick="platformRuntime(\'restart\')">重启容器</button>'
+    +'<button class="act ghost" onclick="platformRuntime(\'logs\')">日志</button>'
+    +'<button class="act ghost" onclick="platformRuntime(\'remove\')">移除容器</button>':'')
+  +'<p>'+link(runtime.login_url,'打开 QQ 登录')+' '+link(runtime.webui_url,'协议管理台')+'</p>'
+  +'<pre id="runtime-output" style="white-space:pre-wrap"></pre></section>'
+  +'<section class="card"><h3>Agent 任务</h3><p id="platform-task-result" role="status"></p>'
+  +(tasks||'<p>'+esc(queue.error||'暂无任务')+'</p>')+'</section>'
+  +'<button class="act ghost" onclick="platformLogout()">退出登录</button>';
+ $('#view').querySelectorAll('button[data-task]').forEach(button=>button.onclick=()=>platformTask(button));
+}
+async function platformTask(button){
+ const {task,action}=button.dataset;
+ if(action==='approve'&&!await dlgConfirm({title:'批准 Agent 任务',body:'连接器领取后将在对应工作区执行，请确认已检查任务内容。'}))return;
+ button.disabled=true;
+ try{
+  const result=await api('/api/v1/platform/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_id:task,action})});
+  if(TAB!=='platform')return;
+  if(result.ok)await vPlatform();
+  if($('#platform-task-result'))$('#platform-task-result').textContent=result.ok?'任务状态已更新。':result.error;
+ }catch(e){
+  if($('#platform-task-result'))$('#platform-task-result').textContent=String(e);
+ }finally{button.disabled=false}
+}
+async function platformPower(action){
+ const r=await api('/api/v1/platform/instance',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
+ $('#platform-service-result').textContent=r.ok?'已提交操作，稍后刷新查看。':r.error;
+}
+async function platformRuntime(action){
+ if(action==='remove'&&!await dlgConfirm({title:'移除协议容器',body:'移除容器后可重新创建，QQ 登录卷保留。',danger:true}))return;
+ const backend=$('#runtime-backend').value;
+ const r=await api('/api/v1/platform/runtime',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,backend})});
+ if(r.ok&&action!=='logs')await vPlatform();
+ $('#runtime-output').textContent=r.logs||r.error||(r.ok?'操作完成':'操作失败');
+}
+async function platformLogout(){
+ const r=await fetch('/api/v1/platform/logout',{method:'POST',headers:{'X-UI-Token':UI_TOKEN}});
+ if(r.ok||r.status===401)location.replace('/');
+}
 document.querySelectorAll('#nav button').forEach(b=>b.onclick=async()=>{if(!await dirtyGuard())return;document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('on'));b.classList.add('on');TAB=b.dataset.t;if(TAB!=='sandbox'&&_sbxTimer){clearInterval(_sbxTimer);_sbxTimer=null}if(TAB!=='runlog'&&_runlogTimer){clearInterval(_runlogTimer);_runlogTimer=null}if(TAB!=='devctrl'&&_devCodeTimer){clearInterval(_devCodeTimer);_devCodeTimer=null}if(TAB!=='status'&&_ncTokTimer){clearInterval(_ncTokTimer);_ncTokTimer=null}if(TAB!=='voice'&&typeof _gsvPollTimer!=='undefined'&&_gsvPollTimer){clearInterval(_gsvPollTimer);_gsvPollTimer=null}skeleton();load()});
 
 var __SBX={mode:'private',gid:'999999',uid:'',nick:'测试群友',atBot:true};
@@ -802,11 +902,11 @@ async function vSandbox(){
  const owner=String(c.owner_qq||'10001');
  if(!__SBX.uid)__SBX.uid=owner;
  const dUp=!!(d&&d.ok), aUp=!!(a&&a.ok), aReady=!!(aUp&&a.ready!==false), up=dUp&&aUp;
- const badgeHtml=aReady
+ const badgeHtml=(up&&aReady)
   ?'<span class="badge" style="background:var(--ok);color:#fff">daemon + agent 运行中 ✓</span>'
   :(up?'<span class="badge b-warn">核心已运行 · 待配置 API Key（内置指令可直接测）</span>'
       :'<span class="badge" style="background:var(--err);color:#fff">daemon / agent 未启动</span>');
- $('#view').innerHTML=head('无需登录真实 QQ，直接在浏览器里测试 Google AI Studio / OpenAI 对话、主人指令、人设、记忆、画图与联网能力。')
+ $('#view').innerHTML=head('使用 MockOneBot 试聊。内置指令可直接测试，AI 回复需要配置模型 API Key。')
  +'<div class="card" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between">'
  +'<div><b>服务状态：</b>'+badgeHtml
  +' <span class="k" style="margin-left:6px">当前协议后端：'+esc(c.protocol_backend||'external_ws')+'</span></div>'
@@ -983,7 +1083,7 @@ async function vStatus(){
   api('/api/app-config').catch(()=>({})),
   api('/api/watchdog').catch(()=>({enabled:false})),
   api('/api/app-info').catch(()=>({})),
-  api('/api/qq-compat').catch(()=>({level:'ok'})),
+  PLATFORM_MODE?Promise.resolve({level:'ok'}):api('/api/qq-compat').catch(()=>({level:'ok'})),
   api('/api/reply-config').catch(()=>({})),
  ]);
  manageBootTimer(b);
@@ -1004,7 +1104,7 @@ async function vStatus(){
   +(wdEvents?'<div style="margin-top:6px"><div class="k">最近事件：</div>'+wdEvents+'</div>':'')
   +'</div>':'';
  const kl=(await api('/api/keys').catch(()=>({keys:[]}))).keys||[];
- const hasKey=kl.length>0;
+ const hasKey=kl.length>0||(PLATFORM_MODE&&a.ok===true&&a.ready===true);
  const ck=(ok,t,tip)=>'<div style="display:flex;gap:8px;align-items:flex-start;margin:4px 0">'
   +'<span class="badge '+(ok?'b-ok':'b-bad')+'" style="flex:none;margin-top:1px">'+(ok?'✓':'!')+'</span>'
   +'<span><b>'+t+'</b>'+(tip?'<div class="k">'+tip+'</div>':'')+'</span></div>';
@@ -1015,7 +1115,17 @@ async function vStatus(){
   +'<span class="badge b-ok">有新版</span><span><b>'+esc(upInfo.latest||'')+'</b>'
   +'<span class="k">（当前 '+esc(upInfo.current||'')+'）</span></span>'
   +'<button class="act ghost" style="margin:0" onclick="goTab(\'about\')">去「关于」页一键更新</button></div>':'';
- const wizard=(!String(c.bot_qq||'').trim()) ? (
+ const platformGuide=PLATFORM_MODE?(
+  '<div class="card"><b>开始使用</b>'
+  +(_curBe==='mock'?'<p>当前使用 MockOneBot。打开沙盒试聊即可测试内置指令，无需登录 QQ。</p>':'')
+  +(!hasKey?'<p>要测试 AI 回复，先在模型设置添加供应商的 API Key。</p>':'')
+  +'<p>接入真实 QQ 时，通过 Compose 部署 NapCat 或 SnowLuma，或在已启用的容器控制器中启动协议端。再到协议端管理页扫码，并配置 OneBot 正向 WebSocket。</p>'
+  +'<div style="display:flex;gap:8px;flex-wrap:wrap">'
+  +(_curBe==='mock'?'<button class="act" onclick="goTab(\'sandbox\')">沙盒试聊</button>':'')
+  +(!hasKey?'<button class="act ghost" onclick="goSettings(\'model\')">配置 API Key</button>':'')
+  +'<button class="act ghost" onclick="goTab(\'platform\')">实例与容器</button></div></div>'
+ ):'';
+ const wizard=(!PLATFORM_MODE&&!String(c.bot_qq||'').trim()) ? (
   '<div class="card" style="border:1px solid var(--acc)">'
   +'<div class="k" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">欢迎使用 ZCode QQ机器人'
   +'<span class="badge" style="background:var(--tint);color:var(--dim)">新手引导 · 跟着做 10 分钟跑起来</span></div>'
@@ -1040,7 +1150,7 @@ async function vStatus(){
   +'<div class="k">回本页点「启动机器人」→ 会自动弹出 NapCat 登录页 → 用<b>机器人那个 QQ 号</b>扫码。登录页若要求填「登录密钥 / Token」：回本页「NapCat 登录密钥」卡片点<b>「打开登录页（免密钥）」</b>直接进（密钥自动从 NapCat 配置读取，也能一键复制）。登录成功后，把机器人拉进群或私聊它，@它说句话试试。第一条回复到了，就全部完成了🎉</div>'
   +'<div class="k" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">常见卡点：①登录页没弹出→看本页启动日志；②登录页要密钥→用「打开登录页（免密钥）」；③扫码后 WebUI 又要求登录→NapCat 换新密钥了，回「NapCat 登录密钥」卡片点「刷新」；④机器人不回→确认群里没被「暂停回应」、Key 有效。更多说明见 README（github.com/Pigeon2333/zcode-qq-bot）</div></div>'
   ) : '';
- const keyWarn=(String(c.bot_qq||'').trim()&&!hasKey)?
+ const keyWarn=(!PLATFORM_MODE&&String(c.bot_qq||'').trim()&&!hasKey)?
   '<div class="card" style="border:1px solid var(--warn)"><b>还差最后一步：AI 大脑还没有 API Key</b>'
   +'<div class="k" style="margin-top:4px">机器人现在能连上 QQ，但不会说话（agent 会一直在线等待，不会算启动失败）。'
   +'填好后立即生效、无需重启：免费注册 <a href="https://open.bigmodel.cn" target="_blank">open.bigmodel.cn</a> → 创建 API Key → 到「设置 → 模型与消耗 → API Key」粘贴（供应商选「智谱」），或用 DeepSeek Key（供应商选 DeepSeek）；也支持 Kimi/OpenAI 等其他供应商。</div>'
@@ -1052,7 +1162,9 @@ async function vStatus(){
  const wsBanner=(wsDown&&Date.now()-window._wsDownSince>60000)?
   '<div class="card" style="border:1px solid var(--err);display:flex;gap:10px;align-items:center;flex-wrap:wrap">'
   +'<span class="badge b-bad">未连接</span><span class="k">机器人和 '+esc(BE_NAME)+' 的连接已经断了 '
-  +Math.round((Date.now()-window._wsDownSince)/60000)+' 分钟，这期间的消息没有收到，也发不出去。账号掉线的话，到「'+esc(BE_NAME)+' 登录密钥」卡片重新扫码或快速登录</span></div>':'';
+  +Math.round((Date.now()-window._wsDownSince)/60000)+' 分钟。'
+  +(PLATFORM_MODE?'请在「实例与容器」和「运行日志」检查协议连接。':'账号掉线的话，到「'+esc(BE_NAME)+' 登录密钥」卡片重新扫码或快速登录')
+  +'</span></div>':'';
  // 识图不可用提醒：用户开着识图，但模型链里一个能看图的模型都没有（实际试出来的结论，不看名字）
  const vv=(a&&a.vision)||null;
  const visionBanner=(vv&&vv.wanted&&(vv.state==='no_vision_model'||vv.state==='no_model'))?
@@ -1103,19 +1215,19 @@ async function vStatus(){
   return {id:id,val:String(el.value??''),foc:el===document.activeElement,s:s,e:e};
  });
  $('#view').innerHTML=head('组件运行状态与机器人开关')+
- `${wizard}${keyWarn}${upBanner}${mhBanner}${wsBanner}${wlBanner}${visionBanner}
+ `${platformGuide}${wizard}${keyWarn}${upBanner}${mhBanner}${wsBanner}${wlBanner}${visionBanner}
  <div class="card"><div class="kv">
   <div><span class="k">消息管道</span> <span class="badge ${d.ok?'b-ok':'b-bad'}">${d.ok?'运行':'停止'}</span></div>
   <div><span class="k">协议框架</span> <span class="badge" style="background:var(--tint);color:var(--dim)">${esc(BE_NAME)}${ws?' · 已连接':' · 断开'}</span></div>
   <div><span class="k">自治大脑</span> ${a&&a.ok?(a.ready===false?'<span class="badge b-warn">等待 API Key</span>':'<span class="badge b-ok">运行</span>'):'<span class="badge b-bad">停止</span>'}</div>
-  <div><span class="k">机器人</span> ${esc(login.nickname||'?')} <span class="mono">(${esc(String(login.user_id||'?'))})</span></div>
+  <div><span class="k">机器人</span> ${login.user_id?esc(login.nickname||'QQ')+' <span class="mono">('+esc(String(login.user_id))+')</span>':'账号未获取'}</div>
  </div>
  <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
-  <button class="act" onclick="powerOn()" ${booting?'disabled style="opacity:.55"':''}>${booting?'启动中…（进度见下方日志）':'启动机器人（幂等防重复）'}</button>
+  ${PLATFORM_MODE?`<button class="act" onclick="goTab('platform')">管理机器人实例</button>`:`<button class="act" onclick="powerOn()" ${booting?'disabled style="opacity:.55"':''}>${booting?'启动中…（进度见下方日志）':'启动机器人（幂等防重复）'}</button>
   <button class="act ghost" onclick="powerOff(false)">停止大脑与管道（保留登录）</button>
-  <button class="act ghost danger" onclick="powerOff(true)">全部停止（含协议端）</button>
+  <button class="act ghost danger" onclick="powerOff(true)">全部停止（含协议端）</button>`}
  </div></div>
- ${_curBe==='napcat'?`<div class="card"><div class="k" style="font-weight:600">NapCat 登录密钥（WebUI Token）
+ ${!PLATFORM_MODE&&(_curBe==='napcat'?`<div class="card"><div class="k" style="font-weight:600">NapCat 登录密钥（WebUI Token）
   <span class="badge" style="margin-left:8px;background:var(--tint);color:var(--dim)">登录页要填的就是它</span></div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
    <span id="nctoken" class="mono" style="font-size:15px;letter-spacing:1px">读取中…</span>
@@ -1124,7 +1236,7 @@ async function vStatus(){
    <button class="act ghost" style="margin:0" onclick="ncFill()">刷新</button>
   </div>
   <div id="nchint" class="k" style="margin-top:6px">NapCat 启动后会自动生成密钥，这里直接读取；扫码登录成功后 NapCat 会更换一次密钥，点「刷新」即可</div>
- </div>`:(_curBe==='snowluma'?`<div class="card" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between"><div><div style="font-weight:600">VNC + SnowLuma 远程桌面与协议管理</div><div class="k" style="margin-top:4px">通过 noVNC 浏览器桌面扫码登录 Linux QQ，OneBot v11 WebSocket 自动双向互通。</div></div><button class="act ghost" style="margin:0" onclick="goTab('backend')">打开「框架管理」</button></div>`:(_curBe==='mock'?`<div class="card" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between"><div><div style="font-weight:600">Web 沙盒模拟器已连接（免真实 QQ）</div><div class="k" style="margin-top:4px">内置模拟 OneBot 服务端在线，可直接在浏览器中测试主人指令、人设、画图与 AI 对话。</div></div><button class="act" style="margin:0" onclick="goTab('sandbox')">去「沙盒试聊」</button></div>`:''))}
+ </div>`:(_curBe==='snowluma'?`<div class="card" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between"><div><div style="font-weight:600">VNC + SnowLuma 远程桌面与协议管理</div><div class="k" style="margin-top:4px">通过 noVNC 浏览器桌面扫码登录 Linux QQ，OneBot v11 WebSocket 自动双向互通。</div></div><button class="act ghost" style="margin:0" onclick="goTab('backend')">打开「框架管理」</button></div>`:(_curBe==='mock'?`<div class="card" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between"><div><div style="font-weight:600">Web 沙盒模拟器${ws?'已连接':'未连接'}（免真实 QQ）</div><div class="k" style="margin-top:4px">在浏览器中测试内置指令和 AI 对话。</div></div><button class="act" style="margin:0" onclick="goTab('sandbox')">去「沙盒试聊」</button></div>`:'')))||''}
  ${bootCardHtml(b)}
  <div class="card"><div class="kv">
   <div><span class="k">当前模型</span> <b>${esc(a.current_model||'—')}</b></div>
@@ -1155,9 +1267,11 @@ async function vStatus(){
   const el=document.getElementById(w.id);if(!el)continue;
   if(el.value!==w.val)el.value=w.val;
   if(w.foc){try{el.focus();if(w.s>=0&&w.e>=0&&el.setSelectionRange)el.setSelectionRange(w.s,w.e)}catch(_){}}}
- $('#headline').textContent=(d.ok&&a&&a.ok)?(mhBad?'⚠ 调不到模型：'+(_mhCn[mhBad.category]||_mhCn.other):'运行中'):'已停止';
- ncFill(true);
- if(!_ncTokTimer)_ncTokTimer=setInterval(()=>{if(TAB==='status')ncFill()},30000);
+ $('#headline').textContent=(d.ok&&a&&a.ok)?(mhBad?'⚠ 调不到模型：'+(_mhCn[mhBad.category]||_mhCn.other):'运行中'):(PLATFORM_MODE?'管理台运行中':'已停止');
+ if(!PLATFORM_MODE){
+  ncFill(true);
+  if(!_ncTokTimer)_ncTokTimer=setInterval(()=>{if(TAB==='status')ncFill()},30000);
+ }
  if(!_queueTimer)_queueTimer=setInterval(()=>{if(TAB==='status')queuePaint()},3000);
  queuePaint();
 }
@@ -1384,11 +1498,8 @@ async function vModels(){
  const th=c.thinking||{};
  const dft=th._default||{enabled:true,level:'high'};
  const thKey=(m)=>{const e=th[m];if(!e)return '';return e.enabled?e.level:'off'};
- const thOpt=(v)=>{const map={'':'跟随默认','off':'关闭思考','high':'思考·高','low':'思考·低'};
-  return Object.keys(map).map(k=>'<option value="'+k+'"'+(v===k?' selected':'')+'>'+map[k]+'</option>').join('')};
- const entries=(c.models||[]).map(x=>{const base=typeof x==='string'?{model:x,key:'',ctx:'',maxout:''}:{model:String(x.model||''),key:String(x.key||''),ctx:x.ctx||'',maxout:x.max_out||''};
-  base.think=thKey(base.model);return base});
- window._mEntries=entries;window._mKeys=keysL;window._mThink=th;
+ const entries=modelEntries(c);
+ window._mEntries=entries;
  const keyLabel=e=>{if(!e.key)return '主Key';const k=keysL.find(x=>x.id===e.key);return k?(k.primary?'★':'')+esc(k.label||k.id):'（Key已删）'};
  const thName={'':'默认','off':'不思考','high':'思考·高','low':'思考·低'};
  const rows=entries.map((e,i)=>{const v=thKey(e.model);const ck=(e.key||'main')+':'+e.model;
@@ -1410,8 +1521,12 @@ async function vModels(){
  const mrow=(u.by_model||[]).map(x=>`<tr><td>${esc(x.model)}</td><td class="tabular-nums">${x.calls}</td>
   <td class="tabular-nums">${x.prompt.toLocaleString()}</td><td class="tabular-nums">${x.completion.toLocaleString()}</td>
   <td class="tabular-nums"><b>${x.total.toLocaleString()}</b></td><td class="mono">${esc(x.last)}</td></tr>`).join('');
- $('#view').innerHTML=head('模型降级链、思考模式与 token 用量统计')+saveHint(_SAVE_HINT)+
- ` <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+ $('#view').innerHTML=head('配置对话模型和推理强度，查看调用用量')+
+ ` <div class="card"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+   <b>对话模型</b><button class="act" style="margin:0" onclick="editModel(-1)">＋ 添加模型</button></div>
+   <div class="k" style="margin-top:6px">从上往下使用模型。点「编辑」设置模型名和推理强度。</div>
+   <div class="chain" style="margin-top:10px">${rows||'<i class="k">还没有添加模型</i>'}</div></div>
+ <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
   ${stat('总量',u.total_tokens,u.total_calls)}${stat('近30天',u.d30_tokens,u.d30_calls)}
   ${stat('近7天',u.d7_tokens,u.d7_calls)}${stat('今日',u.today_tokens,u.today_calls)}
  </div>
@@ -1427,23 +1542,18 @@ async function vModels(){
  ${mrow||'<tr><td colspan=6 class="k">暂无调用记录</td></tr>'}</table></div>
  <div class="card"><div class="k">视觉模型覆盖（一般留空即可：主模型链的 glm-5.3-flash 等新模型原生支持看图；仅当需要指定专用视觉模型如 glm-4.5v 时填写；改完回车或点别处自动保存）</div>
   <div style="display:flex;gap:8px;margin-top:8px"><input id="vmodel" value="${esc(c.vision_model||'')}" style="flex:1;max-width:360px" placeholder="留空=用模型链直接看图" onchange="saveVisionModel()"></div></div>
- <div class="card"><div class="k">思考模式（开思考回答更深入，但 token 消耗显著增加；开思考时自动放大回复长度上限，防止思考把答案挤掉；改动即时生效）</div>
+ <details class="card"><summary style="cursor:pointer">全局推理设置</summary>
   <div style="display:flex;gap:14px;margin-top:10px;flex-wrap:wrap;align-items:center">
-   <label>默认思考：
+   <label>默认推理强度
     <select id="thdef" class="mini" onchange="saveThinking()">
-     <option value="high" ${dft.enabled&&dft.level==='high'?'selected':''}>开启·最高等级</option>
-     <option value="low" ${dft.enabled&&dft.level==='low'?'selected':''}>开启·低等级</option>
+     <option value="high" ${dft.enabled&&dft.level==='high'?'selected':''}>高</option>
+     <option value="low" ${dft.enabled&&dft.level==='low'?'selected':''}>低</option>
      <option value="off" ${!dft.enabled?'selected':''}>关闭</option>
     </select></label>
    <label class="master" style="margin-top:8px"><input type="checkbox" id="thauto" ${th._auto?'checked':''} onchange="saveThinking()">
     <span><b>自动思考</b><div class="k" style="margin-top:2px">按消息难度自动决定：简单寒暄不思考秒回；长文/推理/技术难题开最高思考；开启后忽略逐模型设置</div></span></label>
   </div>
-  <div class="k" style="margin-top:6px">逐模型覆盖：点模型行「编辑」在弹窗中单独设置（默认=跟随上面的默认思考）。</div></div>
- <div class="card"><div class="k">模型降级链：从上往下逐个尝试，某个模型限流/失效会自动冷却并切到下一个。</div>
- <div class="k" style="margin-top:4px">点「编辑」改模型名 / API Key / 上下文档位 / 思考模式。「立即使用」= 无视冷却强制切到该模型（自动切换切错了、或模型已恢复但还在冷却时用）；它再次失败或被移出链会自动解锁。</div>
- <div class="k" style="margin-top:4px">想把某一类活固定用链里的某个模型（回复/该不该接话/判定/记忆），到「设置 → 模型与消耗 → 按用途选模型」里选；默认全部跟随本链。</div>
- <div class="chain" style="margin-top:10px">${rows||'<i class="k">空</i>'}</div>
- <div style="margin-top:10px;display:flex;gap:8px"><button class="act" onclick="editModel(-1)">＋ 添加模型</button></div></div>
+  <div class="k" style="margin-top:6px">模型选择「使用默认设置」时，沿用这里的默认推理强度。</div></details>
  <div class="card"><div class="k" style="display:flex;gap:10px;align-items:center;margin-bottom:8px">限额管理
   <span id="tlimit-badge"></span></div>
   <div class="k">防止机器人用量过大挤占同套餐其他业务：窗口内 token 消耗达到上限后，机器人停止一切响应（主人私聊遥控指令除外），窗口滚动后自动恢复</div>
@@ -1587,43 +1697,137 @@ async function pinModel(i,un){
  toast(un?'已取消锁定，恢复自动切换':'已切换：下一条消息起使用 '+e.model+'（无视冷却）');
  load()}
 function chainOf(entries){return entries.map(e=>(e.key||e.ctx||e.maxout)?{model:e.model,...(e.key?{key:e.key}:{}),...(e.ctx?{ctx:e.ctx}:{}),...(e.maxout?{max_out:e.maxout}:{})}:e.model)}
-async function editModel(i){
- const creating=i<0;const e=creating?{model:'',key:'',ctx:'',think:'',maxout:''}:Object.assign({},window._mEntries[i]);
- const keysL=window._mKeys||[];
- const keyOpts='<option value=""'+(!e.key?' selected':'')+'>主 Key（未指定条目默认用）</option>'
-  +keysL.map(k=>`<option value="${esc(k.id)}"${e.key===k.id?' selected':''}>${k.primary?'★ ':''}${esc(k.label||k.id)}（${esc(k.provider_label||'未设置供应商')}）</option>`).join('');
- const thOpts=['','off','high','low'].map(v=>'<option value="'+v+'"'+((e.think||'')===v?' selected':'')+'>'+({'' :'跟随默认','off':'关闭思考','high':'思考·高','low':'思考·低'})[v]+'</option>').join('');
- const row=(label,inner,hint)=>'<div style="margin-top:10px"><div class="k" style="margin-bottom:4px">'+label+'</div>'+inner+(hint?'<div class="k" style="margin-top:3px">'+hint+'</div>':'')+'</div>';
- const m=document.createElement('div');m.className='dlg-mask';
- m.innerHTML='<div class="dlg" role="dialog" style="max-width:440px;max-height:86vh;overflow-y:auto"><h3>'+(creating?'添加模型':'编辑模型')+'</h3>'
-  +row('模型名','<input id="em_model" value="'+esc(e.model)+'" placeholder="如 glm-5.3-flash" style="width:100%">')
-  +row('API Key','<select id="em_key" class="mini" style="width:100%">'+keyOpts+'</select>','该条目用哪个 Key 调用（模型名需与 Key 的供应商匹配；生图/联网固定用智谱 Key）')
-  +row('上下文档位（千 token）','<input id="em_ctx" type="number" min="4" max="128" value="'+(e.ctx||'')+'" placeholder="按模型默认（flash 系 128）" style="width:100%">','控制注入的对话历史与记忆规模；人设/风格/安全规则永不裁剪')
-  +row('思考模式','<select id="em_th" class="mini" style="width:100%">'+thOpts+'</select>')
-  +row('最大输出（tokens）','<input id="em_maxout" type="number" min="600" max="32768" step="256" value="'+(e.maxout||'')+'" placeholder="默认（按思考档 600–4096）" style="width:100%">','单次回复的输出上限（建议 600 以上；设太小会截断回复、丢失回复末尾的记忆标记）')
-  +'<div class="dlg-btns"><button class="act ghost">取消</button><button class="act">'+(creating?'添加':'保存')+'</button></div></div>';
- document.body.appendChild(m);
- const close=()=>m.remove();
- m.querySelector('.dlg-btns .ghost').onclick=close;
- m.onclick=ev=>{if(ev.target===m)close()};
- m.onkeydown=ev=>{if(ev.key==='Escape')close()};
- m.querySelector('.dlg-btns .act:not(.ghost)').onclick=async()=>{
-  const model=document.getElementById('em_model').value.trim().toLowerCase();
-  const key=document.getElementById('em_key').value;
-  const ctx=parseInt(document.getElementById('em_ctx').value)||0;
-  const th=document.getElementById('em_th').value;
-  const mo=parseInt(document.getElementById('em_maxout').value)||0;
-  if(!model){toast('模型名不能为空',false);return}
-  close();
-  const ent={model,key,ctx:ctx?Math.max(4,Math.min(128,ctx)):'',think:th,maxout:mo?Math.max(256,Math.min(32768,mo)):''};
-  if(creating){(window._mEntries=window._mEntries||[]).push(ent)}
-  else{window._mEntries[i]=ent}
-  const think=Object.assign({},window._mThink||{});
-  if(th)think[model]=th==='off'?{enabled:false,level:'high'}:{enabled:true,level:th};
-  else delete think[model];
-  window._mThink=think;
-  const r=await saveKV('/api/config',{models:chainOf(window._mEntries),thinking:think},(creating?'已添加 ':'已保存 ')+model+'（agent 已热加载）');
-  load()}}
+function modelEntries(config){
+ const thinking=config.thinking||{};
+ return (config.models||[]).map(item=>{
+  const entry=typeof item==='string'?{model:item,key:'',ctx:'',maxout:''}
+   :{model:String(item.model||''),key:String(item.key||''),ctx:item.ctx||'',maxout:item.max_out||''};
+  const override=Object.hasOwn(thinking,entry.model)?thinking[entry.model]:null;
+  entry.think=override?(override.enabled?override.level:'off'):'';
+  return entry;
+ });
+}
+let modelEditorOpening=false;
+async function editModel(i,preferredKey=''){
+ if(modelEditorOpening||$('#model-editor'))return;
+ modelEditorOpening=true;
+ const creating=i<0;
+ const displayed=creating?null:(window._mEntries||[])[i];
+ try{
+  const [config,keyData]=await Promise.all([api('/api/config'),api('/api/keys')]);
+  if(!config.ok||!Array.isArray(config.models)||!keyData.ok||!Array.isArray(keyData.keys)){
+   throw new Error('无法读取模型和 Key，请重试');
+  }
+  const keys=keyData.keys;
+  const original=creating?null:modelEntries(config)[i];
+  if(!creating&&(!original||JSON.stringify(original)!==JSON.stringify(displayed))){
+   toast('模型列表已更新，请重新打开编辑',false);await load();return;
+  }
+  if(preferredKey&&!keys.some(key=>key.id===preferredKey)){
+   toast('此 Key 已不存在，请刷新后重试',false);await load();return;
+  }
+  openModelEditor(i,original,preferredKey,keys,config);
+ }catch(e){
+  toast('无法读取模型和 Key，请重试',false);
+ }finally{
+  modelEditorOpening=false;
+ }
+}
+function openModelEditor(i,original,preferredKey,keys,config){
+ const creating=i<0;
+ const entry=original||{model:'',key:preferredKey,ctx:'',think:'',maxout:''};
+ const option=(value,label,selected)=>'<option value="'+esc(value)+'"'+(selected?' selected':'')+'>'+esc(label)+'</option>';
+ const keyOpts=option('','主 Key',!entry.key)+
+  keys.map(key=>option(key.id,(key.label||key.id)+'（'+(key.provider_label||key.provider||'未设置供应商')+'）',entry.key===key.id)).join('')+
+  (entry.key&&!keys.some(key=>key.id===entry.key)?option(entry.key,'原 Key 已删除',true):'');
+ const levels=[['',creating?'沿用已有设置或默认':'使用默认设置'],['off','关闭'],['low','低'],['high','高']];
+ if(entry.think&&!levels.some(([value])=>value===entry.think))levels.push([entry.think,entry.think]);
+ const strengthOpts=levels.map(([value,label])=>option(value,label,entry.think===value)).join('');
+ const dialog=document.createElement('div');
+ dialog.id='model-editor';
+ dialog.className='dlg-mask';
+ dialog.innerHTML=
+  '<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="em_title" style="max-width:440px;max-height:86vh;overflow-y:auto">'
+  +'<h3 id="em_title">'+(creating?'添加模型':'编辑模型')+'</h3>'
+  +'<form style="display:grid;gap:12px">'
+  +'<label class="k" style="display:block" for="em_key">API Key <select id="em_key" class="mini" style="display:block;width:100%;margin-top:4px">'+keyOpts+'</select></label>'
+  +'<label class="k" style="display:block" for="em_model">模型名 <input id="em_model" value="'+esc(entry.model)+'" list="em_suggestions" placeholder="输入模型 ID" required autocomplete="off" style="display:block;margin-top:4px"></label>'
+  +'<datalist id="em_suggestions"></datalist>'
+  +'<div id="em_suggestion" class="k" hidden style="overflow-wrap:anywhere"><button class="act ghost" type="button" style="margin:0">填入建议模型</button> <span></span></div>'
+  +'<label class="k" style="display:block" for="em_th">推理强度 <select id="em_th" class="mini" style="display:block;width:100%;margin-top:4px">'+strengthOpts+'</select></label>'
+  +'<div class="k">相同模型名共用推理强度，即使使用不同 Key。</div>'
+  +(config.thinking?._auto?'<div class="k">已开启自动思考，当前按消息难度决定推理强度。</div>':'')
+  +'<details><summary class="k" style="cursor:pointer">高级选项</summary>'
+  +'<label class="k" style="display:block;margin-top:8px" for="em_ctx">上下文档位（千 token） <input id="em_ctx" type="number" min="4" max="128" value="'+esc(entry.ctx)+'" placeholder="按模型默认" style="display:block;margin-top:4px"></label>'
+  +'<label class="k" style="display:block;margin-top:8px" for="em_maxout">最大输出（tokens） <input id="em_maxout" type="number" min="256" max="32768" value="'+esc(entry.maxout)+'" placeholder="按推理强度决定" style="display:block;margin-top:4px"></label></details>'
+  +'<div class="k" role="alert" hidden></div>'
+  +'<div class="dlg-btns" style="margin-top:0"><button class="act ghost" type="button">取消</button><button class="act" type="submit">'+(creating?'添加':'保存')+'</button></div></form></div>';
+ document.body.appendChild(dialog);
+ const form=dialog.querySelector('form');
+ const input=dialog.querySelector('#em_model');
+ const keySelect=dialog.querySelector('#em_key');
+ const suggestion=dialog.querySelector('#em_suggestion');
+ const error=dialog.querySelector('[role=alert]');
+ const button=form.querySelector('button[type=submit]');
+ const active=document.activeElement;
+ function showSuggestions(){
+  const key=keySelect.value?keys.find(item=>item.id===keySelect.value):keys.find(item=>item.primary);
+  const models=config.model_suggestions?.[key?.provider]||[];
+  dialog.querySelector('#em_suggestions').innerHTML=models.map(model=>option(model,model,false)).join('');
+  suggestion.hidden=!models.length;
+  suggestion.querySelector('span').textContent=models[0]||'';
+  suggestion.querySelector('button').onclick=()=>{input.value=models[0];input.focus()};
+ }
+ function close(){
+  if(button.disabled)return;
+  dialog.remove();if(active?.isConnected)active.focus();
+ }
+ showSuggestions();
+ keySelect.onchange=showSuggestions;
+ form.querySelector('.dlg-btns .ghost').onclick=close;
+ dialog.onclick=ev=>{if(ev.target===dialog)close()};
+ dialog.onkeydown=ev=>{if(ev.key==='Escape')close()};
+ input.focus();
+ form.onsubmit=async ev=>{
+  ev.preventDefault();
+  if(button.disabled)return;
+  const model=input.value.trim();
+  if(!model){input.value='';input.reportValidity();return}
+  if(model==='_auto'||model==='_default'){
+   error.textContent='此名称用于推理配置，请输入其他模型名。';error.hidden=false;return;
+  }
+  const updated={model,key:keySelect.value,ctx:Number(dialog.querySelector('#em_ctx').value),maxout:Number(dialog.querySelector('#em_maxout').value)};
+  const strength=dialog.querySelector('#em_th').value;
+  const controls=form.querySelectorAll('input,select,button');
+  controls.forEach(el=>{el.disabled=true});
+  error.hidden=true;
+  try{
+   const latest=await api('/api/config');
+   if(!latest.ok||!Array.isArray(latest.models))throw new Error('无法读取当前模型列表，请重试。');
+   const entries=modelEntries(latest);
+   if(!creating&&JSON.stringify(entries[i])!==JSON.stringify(original)){
+    throw new Error('此模型已修改，请关闭窗口后重新编辑。');
+   }
+   if(creating)entries.push(updated);
+   else entries[i]=updated;
+   const thinking={...latest.thinking};
+   if(!creating&&original.model!==model&&!entries.some(item=>item.model===original.model)){
+    delete thinking[original.model];
+   }
+   if(strength)Object.defineProperty(thinking,model,{value:{enabled:strength!=='off',level:strength==='off'?'high':strength},enumerable:true,configurable:true,writable:true});
+   else if(!creating&&original.model===model)delete thinking[model];
+   const result=await saveKV('/api/config',{models:chainOf(entries),thinking},(creating?'已添加 ':'已保存 ')+model+'（agent 已热加载）');
+   if(!result.ok)throw new Error(result.error||'保存失败，请重试。');
+   dialog.remove();
+   await load();
+  }catch(e){
+   error.textContent=e.message||'模型保存失败，请重试。';
+   error.hidden=false;
+  }finally{
+   controls.forEach(el=>{el.disabled=false});
+  }
+ };
+}
 const _REACT_TABLE=[["129","👍 赞"],["4","😏 得意"],["2","😊 可爱"],["5","😭 流泪"],["8","😴 睡"],["63","🍉 吃瓜"],["74","🐶 狗头"]];
 async function saveReaction(){
  const on=document.getElementById('rcton');
@@ -2760,6 +2964,7 @@ function stKeys(c,keysL){
   ['aistudio','Google AI Studio（原生）'],
   ['gemini','Gemini（OpenAI 兼容）'],
   ['openai','OpenAI'],
+  ['anthropic','Anthropic Messages'],
   ['deepseek','DeepSeek'],
   ['siliconflow','硅基流动'],
   ['openrouter','OpenRouter'],
@@ -2770,31 +2975,70 @@ function stKeys(c,keysL){
   ['commandcode','CommandCode'],
   ['custom','自定义 OpenAI 兼容'],
  ];
+ const providerOptions=(selected)=>provOpts.map(([id,label])=>
+  `<option value="${id}"${selected===id?' selected':''}>${esc(label)}</option>`).join('');
  return `
- <div class="card"><div class="k">支持 <b>Google AI Studio 原生 API</b>（Gemini 4 / Nano Banana 生图 / Gemini 3.8 TTS / Google Search）与<b>标准 OpenAI 兼容格式</b>（OpenAI、DeepSeek、硅基流动、OpenRouter 及本地 Ollama / vLLM / OneAPI / NewAPI 网关）。多个 Key 时勾选「主」作为默认主凭证。</div>
-  <div style="margin-top:10px">${keysL.map(k=>`<div class="row">
-   <label style="margin:0;flex:none;white-space:nowrap"><input type="radio" name="primkey" ${k.primary?'checked':''} onchange="setPrimary('${esc(k.id)}')"> 主</label>
-   <span class="badge" style="flex:none;background:var(--tint);color:var(--dim)">${esc(k.provider_label||k.provider||'未设置')}</span>
-   <input value="${esc(k.label||'')}" data-kid="${esc(k.id)}" style="flex:1" onchange="renameKey('${esc(k.id)}',this)">
-   <span class="mono" style="flex:none;width:160px">${esc(k.mask||'')}${k.base_url?'<br><span class="k mono" style="font-size:11px">'+esc(k.base_url)+'</span>':''}</span>
-   <select class="mini" style="flex:none;width:148px" title="该 Key 的供应商" onchange="setKeyProvider('${esc(k.id)}',this.value)">
-    ${provOpts.map(p=>`<option value="${p[0]}"${(k.provider||'zhipu')===p[0]?' selected':''}>${esc(p[1])}</option>`).join('')}
-   </select>
-   <button class="act ghost danger" onclick="delKey('${esc(k.id)}')">删除</button></div>`).join('')||'<i class="k">尚未配置任何 Key（也可直接通过环境变量 GEMINI_API_KEY / OPENAI_API_KEY 注入）</i>'}</div>
-  <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-   <input id="nklabel" placeholder="备注，如：AI Studio 主号" style="width:135px">
-   <select id="nkprov" class="mini" style="width:170px" onchange="document.getElementById('nkbase').placeholder=this.value==='custom'?'必填：http://127.0.0.1:11434/v1 或 https://api.xxx.com/v1':'可选反代 Base URL（留空用官方地址）'">
-    ${provOpts.map(p=>`<option value="${p[0]}">${esc(p[1])}</option>`).join('')}
-   </select>
-   <input id="nkbase" placeholder="可选反代 Base URL（留空用官方默认；自定义必填）" style="flex:1;min-width:210px">
-   <input id="nkval" type="password" placeholder="粘贴 API Key（本地 Ollama 可填 ollama）" style="flex:1;min-width:180px">
-   <button class="act" onclick="addKey()">添加 Key</button></div>
-  <div class="k" style="margin-top:6px">推荐模型：Google AI Studio 填 <span class="mono">gemini-4-hydrogen</span>（主力对话/识图）与 <span class="mono">gemini-3.5-flash-lite</span>（轻量门控）；OpenAI 填 <span class="mono">gpt-4o</span> / <span class="mono">gpt-4o-mini</span>。添加主 Key 后到左侧「模型管理」把对应模型名加入模型链即可。</div>
-  <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-   <span class="k" style="flex:none">API 出站代理（可选）</span>
-   <input id="apiproxy" value="${esc(String(c.api_proxy||''))}" style="width:230px" placeholder="http://127.0.0.1:7890（留空=直连）" onchange="saveKV('/api/app-config',{api_proxy:this.value.trim()},'API 代理已保存（即时生效）')">
-   <label class="k" style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" ${c.allow_local_api!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{allow_local_api:this.checked?1:0},'本地/内网 API 开关已保存')"> 允许连接本地/局域网 API 网关（Ollama / vLLM / OneAPI / CLIProxyAPI）</label>
-  </div></div>`}
+ <div class="card">
+  <form onsubmit="event.preventDefault();addKey()">
+   <div class="key-fields">
+    <label class="key-field">供应商
+     <select id="nkprov" class="mini" onchange="updateKeyBaseField(this.value)">${providerOptions('aistudio')}</select>
+    </label>
+    <label class="key-field">API Key
+     <input id="nkval" type="password" placeholder="粘贴 API Key" autocomplete="off" spellcheck="false">
+    </label>
+   </div>
+   <details class="key-advanced" id="nkadvanced">
+    <summary class="k">备注与网关地址</summary>
+    <div class="key-fields">
+     <label class="key-field">备注（可选）
+      <input id="nklabel" maxlength="24" placeholder="如 AI Studio 主号">
+     </label>
+     <label class="key-field"><span id="nkbase-label">Base URL（可选）</span>
+      <input id="nkbase" maxlength="300" placeholder="留空使用供应商的官方地址" spellcheck="false">
+     </label>
+    </div>
+   </details>
+   <div class="key-actions"><button class="act" type="submit">添加 Key</button></div>
+  </form>
+  <div class="key-list">
+   ${keysL.length?`<div class="k">已添加的 Key · 选择「配置模型」后即可为对应的 Key 添加模型。</div>`:''}
+   ${keysL.slice().reverse().map(k=>`<div class="key-entry" data-kid="${esc(k.id)}">
+    <div class="key-heading">
+     <span class="mono">${esc(k.mask||'')}</span>
+     ${k.primary?'<span class="badge b-ok">主 Key</span>':''}
+    </div>
+    <div class="key-fields">
+     <label class="key-field">备注
+      <input value="${esc(k.label||'')}" maxlength="24" onchange="renameKey(this.closest('.key-entry').dataset.kid,this)">
+     </label>
+     <label class="key-field">供应商
+      <select class="mini" onchange="setKeyProvider(this.closest('.key-entry').dataset.kid,this.value)">
+       ${providerOptions(k.provider||'zhipu')}
+      </select>
+     </label>
+    </div>
+    ${k.base_url?`<div class="key-url k">Base URL <span class="mono">${esc(k.base_url)}</span></div>`:''}
+    <div class="key-actions">
+     <button class="act" onclick="editModel(-1,this.closest('.key-entry').dataset.kid)">配置模型</button>
+     ${k.primary?'':`<button class="act ghost" onclick="setPrimary(this.closest('.key-entry').dataset.kid)">设为主 Key</button>`}
+     <button class="act ghost danger" onclick="delKey(this.closest('.key-entry').dataset.kid)">删除</button>
+    </div>
+   </div>`).join('')||'<div class="k">尚未在此添加 Key。</div>'}
+  </div>
+  <div class="key-gateway">
+   <label class="key-field">API 出站代理（可选）
+    <input id="apiproxy" value="${esc(String(c.api_proxy||''))}" placeholder="留空直连" onchange="saveKV('/api/app-config',{api_proxy:this.value.trim()},'API 代理已保存（即时生效）')">
+   </label>
+   <label class="k"><input type="checkbox" ${c.allow_local_api!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{allow_local_api:this.checked?1:0},'本地/内网 API 开关已保存')">允许连接本地或局域网 API 网关</label>
+  </div>
+ </div>`}
+function updateKeyBaseField(provider){
+ const custom=provider==='custom';
+ $('#nkbase-label').textContent=custom?'Base URL（必填）':'Base URL（可选）';
+ $('#nkbase').placeholder=custom?'如 http://127.0.0.1:11434/v1':'留空使用供应商的官方地址';
+ if(custom)$('#nkadvanced').open=true;
+}
 function stMultimodal(c){
  const ip=String(c.image_provider||'auto');
  const sp=String(c.search_provider||'auto');
@@ -6206,6 +6450,8 @@ class UiHandler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if C.PLATFORM_MODE:
+            self.send_header("Cache-Control", "no-store")
         self._cors_apply()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -6221,9 +6467,20 @@ class UiHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _html(self, tk=""):
-        token = ui_token()
-        # strip：用户从记事本复制令牌常带末尾换行/空格，逐字比对会永远落锁
-        page = PAGE.replace("__UITOKEN__", token if tk.strip() == token else "")
+        if C.PLATFORM_MODE:
+            if not platform.session_authed(self):
+                return self._reply_bytes("text/html; charset=utf-8", platform.LOGIN_PAGE, "no-store")
+            token = platform.CSRF_HEADER
+            nav = '<button data-t="platform">实例与容器</button>'
+        else:
+            token = ui_token()
+            token = token if tk.strip() == token else ""
+            nav = ""
+        page = (PAGE.replace("__UITOKEN__", token).replace("__PLATFORM_NAV__", nav)
+                .replace("__PLATFORM_MODE__", "1" if C.PLATFORM_MODE else "0"))
+        if C.PLATFORM_MODE:
+            page = (page.replace("<title>ZCode QQ机器人</title>", "<title>Web QQBot</title>")
+                    .replace(">AGY QQ机器人<", ">Web QQBot<"))
         body = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -6235,6 +6492,8 @@ class UiHandler(BaseHTTPRequestHandler):
 
     def _authed(self, u, q):
         """API 鉴权：X-UI-Token 头或 ?tk= 与令牌一致。页面本身始终可加载（锁定态）。"""
+        if C.PLATFORM_MODE:
+            return platform.browser_authed(self)
         want = ui_token().strip()
         # strip：粘贴的令牌/URL 参数可能带首尾空白（记事本复制常见），容错比对；
         # 恒时比较（compare_digest）：避免逐字符比对漏出计时侧信道
@@ -6285,6 +6544,14 @@ class UiHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        if u.path.startswith("/api/v1/tasks") or u.path == "/v1/messages":
+            from qq_integrations.http import handle
+            if handle(self):
+                return
+        if C.PLATFORM_MODE and u.path in {"/health/live", "/health/ready"}:
+            live = u.path == "/health/live"
+            ready = live or platform.status()["ok"]
+            return self._reply(200 if ready else 503, {"ok": ready})
         if u.path == "/" or u.path == "/index.html":
             return self._html(str(q.get("tk") or ""))
         if u.path == "/app-icon.png":
@@ -6298,6 +6565,13 @@ class UiHandler(BaseHTTPRequestHandler):
             return self._reply_bytes("image/png", raw, cache_control="no-store")
         if not self._authed(u, q):
             return self._reply(401, {"ok": False, "error": "unauthorized"})
+        if C.PLATFORM_MODE and u.path == "/api/v1/platform/instance":
+            return self._reply(200, platform.status())
+        if C.PLATFORM_MODE and u.path == "/api/v1/platform/runtime":
+            return self._reply(200, platform.runtime_status())
+        if C.PLATFORM_MODE and u.path == "/api/v1/platform/tasks":
+            from qq_integrations.tasks import Queue
+            return self._reply(200, {"ok": True, "tasks": Queue().list()})
         if u.path == "/api/daemon-status":
             return self._reply(200, proxy_get("127.0.0.1", _daemon_port(), "/status",
                                               read_const(TOKEN_PATH)))
@@ -6313,6 +6587,14 @@ class UiHandler(BaseHTTPRequestHandler):
                                {"ok": False, "workers": 0, "busy": 0,
                                 "sessions": []})
         if u.path == "/api/power/status":
+            if C.PLATFORM_MODE:
+                state = platform.status()
+                return self._reply(200, {
+                    "ok": True, "running": not state["ok"], "done": state["ok"],
+                    "failed": False, "steps": [],
+                    "final": ("机器人已启动" if state.get("desired_running") else "机器人已停止")
+                    if state["ok"] else "机器人服务等待就绪",
+                })
             _boot_state_load()
             with _boot_lock:
                 snap = {"running": _boot_state["running"], "done": _boot_state["done"],
@@ -6461,10 +6743,13 @@ class UiHandler(BaseHTTPRequestHandler):
                     continue
             return self._reply(200, {"ok": False, "error": "记录不存在或已滚动清理"})
         if u.path == "/api/config":
+            from qq_ai_providers import PROVIDER_DEFAULT_CHAINS
+
             cfg = load_json_const(MODEL_CHAIN_PATH, {"models": [], "paused": False})
             return self._reply(200, {"ok": True, "models": cfg.get("models", []),
                                      "vision_model": cfg.get("vision_model", ""),
-                                     "thinking": cfg.get("thinking", {})})
+                                     "thinking": cfg.get("thinking", {}),
+                                     "model_suggestions": PROVIDER_DEFAULT_CHAINS})
         if u.path == "/api/groups":
             data = load_json_const(GROUPS_PATH, {})
             # 生效状态以 daemon 实际在用的为准：/status 的 wl_state 与 ws_connected
@@ -7220,6 +7505,11 @@ class UiHandler(BaseHTTPRequestHandler):
                 for sub in sorted(root.iterdir(), reverse=True):
                     if not sub.is_dir():
                         continue
+                    if C.PLATFORM_MODE:
+                        meta = platform.read_json(sub / "snapshot.json", {})
+                        if meta.get("schema_version") == 1:
+                            items.append({"name": sub.name, "count": len(meta.get("paths", []))})
+                        continue
                     n = sum(1 for f in C.backup_files_for(cfg)
                             if ((sub / os.path.basename(f)).is_file()
                                 or (sub / os.path.basename(f)).is_dir()))
@@ -7247,12 +7537,71 @@ class UiHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        if u.path.startswith("/api/v1/tasks") or u.path == "/v1/messages":
+            from qq_integrations.http import handle
+            if handle(self):
+                return
+        if C.PLATFORM_MODE and u.path == "/api/v1/platform/session":
+            try:
+                body = self._body()
+            except _BodyError as e:
+                return self._reply(e.code, {"ok": False, "error": e.msg})
+            return platform.session_route(self, body, ui_token())
         if not self._authed(u, q):
+            self.close_connection = True
             return self._reply(401, {"ok": False, "error": "unauthorized"})
         try:
             body = self._body()
         except _BodyError as e:
             return self._reply(e.code, {"ok": False, "error": e.msg})
+        if C.PLATFORM_MODE:
+            if u.path == "/api/v1/platform/logout":
+                return platform.logout(self)
+            if u.path == "/api/v1/platform/instance":
+                action = body.get("action")
+                if action not in ("start", "stop", "restart"):
+                    return self._reply(400, {"ok": False, "error": "不支持的实例操作"})
+                platform.set_power(action)
+                return self._reply(202, {"ok": True})
+            if u.path == "/api/v1/platform/runtime":
+                action, backend = body.get("action"), body.get("backend")
+                if action not in ("start", "stop", "restart", "logs", "remove") or (
+                    action == "start" and backend not in ("napcat", "snowluma")
+                ):
+                    return self._reply(400, {"ok": False, "error": "不支持的容器操作"})
+                result = platform.runtime_status(action, backend if action == "start" else None)
+                return self._reply(200 if result.get("ok") else 502, result)
+            if u.path == "/api/v1/platform/tasks":
+                from qq_integrations.tasks import Queue, TaskError
+                task_id, action = body.get("task_id"), body.get("action")
+                if (not isinstance(task_id, str) or not re.fullmatch(r"[a-f0-9]{32}", task_id)
+                        or action not in ("approve", "cancel")):
+                    return self._reply(400, {"ok": False, "error": "不支持的任务操作"})
+                try:
+                    task = Queue().moderate(task_id, action)
+                except TaskError as error:
+                    return self._reply(error.status, {"ok": False, "error": str(error)})
+                return self._reply(200, {"ok": True, "task": task})
+            if u.path == "/api/power/on":
+                platform.set_power("start")
+                return self._reply(200, {"ok": True, "started": True})
+            if u.path == "/api/power/off":
+                platform.set_power("stop")
+                return self._reply(200, {"ok": True, "notes": []})
+            if u.path == "/api/backend-switch":
+                backend = body.get("backend")
+                if os.environ.get("QQBOT_PROTOCOL_BACKEND") or backend not in ("mock", "external_ws"):
+                    return self._reply(409, {"ok": False, "error": "请通过 Compose 配置协议后端。"})
+                C.save_app_config({"protocol_backend": backend})
+                platform.set_power("restart")
+                return self._reply(200, {"ok": True, "backend": backend, "notes": []})
+            if u.path in {"/api/snowluma/action", "/api/update/run", "/api/autostart",
+                          "/api/switch-account", "/api/qq-version-lock", "/api/napcat-install",
+                          "/api/napcat-runtime/install", "/api/llonebot-download",
+                          "/api/llonebot-install-path"}:
+                return self._reply(409, {"ok": False, "error": "请通过容器部署配置管理此操作。"})
+            if u.path == "/api/sandbox/send" and S.protocol_backend(C.load_app_config()) != "mock":
+                return self._reply(409, {"ok": False, "error": "沙盒试聊需要使用 MockOneBot 实例。"})
         if u.path == "/api/snowluma/action":
             cfg = C.load_app_config()
             act = str(body.get("action") or "write_compose").strip().lower()
@@ -7890,6 +8239,13 @@ class UiHandler(BaseHTTPRequestHandler):
                                          "error": r.get("error", "agent 未运行")})
             return self._reply(200, r)
         if u.path == "/api/backup-now":
+            if C.PLATFORM_MODE:
+                from qq_platform_data import snapshot
+                cfg = C.load_app_config()
+                root = pathlib.Path(cfg.get("backup_dir") or C.DATA_ROOT / "backups")
+                name = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+                copied = snapshot(C.DATA_ROOT, root / name, C.backup_files_for(cfg))
+                return self._reply(200, {"ok": True, "name": name, "count": len(copied)})
             import qq_bot_agent as _A
             _A._backup_data()
             return self._reply(200, {"ok": True})
@@ -7916,6 +8272,19 @@ class UiHandler(BaseHTTPRequestHandler):
             src_dir = root / name
             if not src_dir.is_dir():
                 return self._reply(400, {"ok": False, "error": "备份不存在: %s" % name})
+            if C.PLATFORM_MODE:
+                if src_dir.is_symlink():
+                    return self._reply(400, {"ok": False, "error": "备份路径无效。"})
+                from qq_platform_data import restore
+                with platform.POWER_LOCK:
+                    state = platform.status()
+                    if not state["ok"] or state.get("desired_running"):
+                        return self._reply(409, {"ok": False, "error": "请先停止当前机器人，再恢复数据。"})
+                    try:
+                        restored = restore(src_dir, C.DATA_ROOT, replace=True)
+                    except (OSError, ValueError) as error:
+                        return self._reply(400, {"ok": False, "error": str(error)})
+                return self._reply(200, {"ok": True, "restored": restored, "missing": [], "overlay": []})
             restored, missing, overlay = [], [], []
 
             def _rm_restore_path(p):
@@ -8020,25 +8389,27 @@ class UiHandler(BaseHTTPRequestHandler):
                 if not isinstance(models, list) or not models or \
                         not all(_entry_ok(m) for m in models[:8]):
                     return self._reply(400, {"ok": False, "error": "models 必须是非空数组(<=8)：模型名或{model,key}"})
-                # 智谱模型名大小写敏感，统一转小写防止手滑（大写名会被平台报套餐失效）
+                # 模型 ID 由供应商指定，需保留大小写。
                 norm = []
                 for m in models:
                     if isinstance(m, dict):
                         kid = str(m.get("key", "")).strip()[:40]
                         try:
-                            ctx = max(4, min(128, int(m.get("ctx", 0))))
+                            ctx = int(m.get("ctx", 0))
+                            ctx = max(4, min(128, ctx)) if ctx else 0
                         except (TypeError, ValueError):
                             ctx = 0
                         try:
-                            mo = max(256, min(32768, int(m.get("max_out", 0))))
+                            mo = int(m.get("max_out", 0))
+                            mo = max(256, min(32768, mo)) if mo else 0
                         except (TypeError, ValueError):
                             mo = 0
-                        norm.append({"model": str(m["model"]).strip().lower(),
+                        norm.append({"model": str(m["model"]).strip(),
                                      **({"key": kid} if kid else {}),
                                      **({"ctx": ctx} if ctx else {}),
                                      **({"max_out": mo} if mo else {})})
                     else:
-                        norm.append(str(m).strip().lower())
+                        norm.append(str(m).strip())
                 cfg["models"] = norm
             if "vision_model" in body:
                 vm = str(body.get("vision_model", "")).strip()
@@ -8056,8 +8427,8 @@ class UiHandler(BaseHTTPRequestHandler):
                     elif k == "_default" and isinstance(v, dict):
                         clean["_default"] = {"enabled": bool(v.get("enabled", True)),
                                              "level": str(v.get("level", "high"))[:10]}
-                    elif isinstance(k, str) and len(k) <= 60 and isinstance(v, dict):
-                        clean[k.lower()] = {"enabled": bool(v.get("enabled", True)),
+                    elif isinstance(k, str) and isinstance(v, dict):
+                        clean[k] = {"enabled": bool(v.get("enabled", True)),
                                             "level": str(v.get("level", "high"))[:10]}
                 cfg["thinking"] = clean
             write_const(MODEL_CHAIN_PATH, json.dumps(cfg, ensure_ascii=False, indent=2))
@@ -10243,11 +10614,14 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="qq-bot admin UI")
     ap.add_argument("--port", type=int, default=DEFAULT_UI_PORT)
+    ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--daemon-port", type=int, default=DEFAULT_DAEMON_PORT)
     ap.add_argument("--agent-port", type=int, default=DEFAULT_AGENT_PORT)
     ap.add_argument("--parent-pid", type=int, default=0,
                     help="父进程 PID；父进程退出时本进程自动退出（桌面应用用）")
     args = ap.parse_args()
+    if args.bind != "127.0.0.1" and not C.PLATFORM_MODE:
+        ap.error("--bind requires platform mode")
     PORTS["daemon"] = args.daemon_port
     PORTS["agent"] = args.agent_port
 
@@ -10266,7 +10640,7 @@ def main():
             super().server_bind()
 
     try:
-        srv = UiServer(("127.0.0.1", args.port), UiHandler)
+        srv = UiServer((args.bind, args.port), UiHandler)
     except OSError as e:
         print(json.dumps({"admin_ui_ready": False,
                           "error": "端口 %d 被占用（多半是旧版本残留进程仍在"
@@ -10278,11 +10652,12 @@ def main():
     if args.parent_pid:
         threading.Thread(target=_watch_parent, args=(args.parent_pid,),
                          daemon=True).start()
-    threading.Thread(target=_watchdog_loop, daemon=True).start()
-    threading.Thread(target=_auto_update_check, daemon=True).start()
+    if not C.PLATFORM_MODE:
+        threading.Thread(target=_watchdog_loop, daemon=True).start()
+        threading.Thread(target=_auto_update_check, daemon=True).start()
     threading.Thread(target=_gsv_autostart, daemon=True).start()
     print(json.dumps({"admin_ui_ready": True, "url": "http://127.0.0.1:%d" % args.port,
-                      "watchdog": True}, ensure_ascii=False), flush=True)
+                      "watchdog": not C.PLATFORM_MODE}, ensure_ascii=False), flush=True)
     srv.serve_forever()
 
 

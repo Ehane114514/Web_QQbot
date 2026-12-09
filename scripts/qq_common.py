@@ -21,6 +21,7 @@ except ImportError:
 
 IS_WINDOWS = (os.name == "nt")
 IS_LINUX = sys.platform.startswith("linux")
+PLATFORM_MODE = os.environ.get("QQBOT_PLATFORM_MODE") == "1"
 
 # 脚本目录（本文件所在目录），所有业务脚本与其同级
 SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -220,6 +221,8 @@ def backup_files_for(app_cfg):
 # custom 供应商的 base 由 Key 条目自带 base_url。
 # 注：openai/grok/gemini 国内直连不可达，需在设置里配 API 代理。
 API_PROVIDERS = {
+    "anthropic": {"label": "Anthropic Messages", "base": "https://api.anthropic.com",
+                  "path": "/v1/messages"},
     "aistudio": {"label": "Google AI Studio（原生 Gemini API）",
                  "base": "https://generativelanguage.googleapis.com",
                  "path": "/v1beta/interactions", "native_gemini": True},
@@ -409,7 +412,7 @@ def logs_dir():
     return p or os.path.join(DATA_DIR, "logs")
 
 
-def load_app_config():
+def _read_app_config():
     """读 app_config.json；不存在或格式异常时返回默认值（不回写，写由显式保存触发）。"""
     cfg = dict(DEFAULT_CONFIG)
     try:
@@ -427,6 +430,24 @@ def load_app_config():
     return cfg
 
 
+def load_app_config():
+    """Read stored configuration plus deployment overrides."""
+    cfg = _read_app_config()
+    if PLATFORM_MODE:
+        configured_backend = os.environ.get("QQBOT_PROTOCOL_BACKEND", "")
+        if configured_backend in {"mock", "external_ws"}:
+            cfg["protocol_backend"] = configured_backend
+        elif cfg["protocol_backend"] not in {"mock", "external_ws"}:
+            cfg["protocol_backend"] = "mock"
+        if os.environ.get("QQBOT_ONEBOT_WS_URL"):
+            cfg["onebot_ws_url"] = os.environ["QQBOT_ONEBOT_WS_URL"]
+        for key in ("ui_port", "daemon_port", "agent_admin_port", "mock_ws_port", "mock_api_port"):
+            cfg[key] = int(os.environ.get(f"QQBOT_{key.upper()}") or DEFAULT_CONFIG[key])
+        cfg.update(update_check=False, ui_allow_sandbox_cors=False,
+                   snowluma_autostart_container=False, qq_version_lock=False)
+    return cfg
+
+
 def save_app_config(cfg):
     """写 app_config.json（仅数据目录内；pathlib 常量路径）。
 
@@ -434,7 +455,7 @@ def save_app_config(cfg):
     高频读取本文件时原子替换会偶发 WinError 5。策略：
     ① 最多重试 6 次 os.replace（每次间隔递增）；② 仍失败则退化为就地写入。
     """
-    merged = load_app_config()
+    merged = _read_app_config()
     for k in DEFAULT_CONFIG:
         if k in cfg:
             merged[k] = cfg[k]
@@ -445,7 +466,7 @@ def save_app_config(cfg):
     for attempt in range(6):
         try:
             os.replace(str(tmp), str(APP_CONFIG_PATH))
-            return merged
+            return load_app_config()
         except PermissionError as e:
             last = e
             time.sleep(0.08 * (attempt + 1))
@@ -453,7 +474,7 @@ def save_app_config(cfg):
     try:
         APP_CONFIG_PATH.write_text(text, encoding="utf-8")
         os.remove(str(tmp)) if tmp.exists() else None
-        return merged
+        return load_app_config()
     except OSError:
         raise last if last else OSError("保存 app_config 失败")
 

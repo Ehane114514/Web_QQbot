@@ -44,6 +44,7 @@ GEMINI_TTS_VOICES = [
 ]
 
 PROVIDER_DEFAULT_CHAINS = {
+    "anthropic": ["claude-sonnet-5-5"],
     "aistudio": ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
     "gemini": ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
     "openai": ["gpt-4o-mini", "gpt-4o"],
@@ -146,6 +147,7 @@ def load_all_credentials(data_dir=None):
 
     # 环境变量补充（不落盘，开箱即用）
     env_specs = [
+        ("anthropic", os.environ.get("ANTHROPIC_API_KEY") or "", "ENV_ANTHROPIC"),
         ("aistudio", os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "", "ENV_GEMINI"),
         ("openai", os.environ.get("OPENAI_API_KEY") or "", "ENV_OPENAI"),
         ("deepseek", os.environ.get("DEEPSEEK_API_KEY") or "", "ENV_DEEPSEEK"),
@@ -159,7 +161,9 @@ def load_all_credentials(data_dir=None):
                 "label": eid,
                 "key": v,
                 "provider": prov,
-                "base_url": os.environ.get("OPENAI_BASE_URL", "").strip() if prov == "openai" else "",
+                "base_url": os.environ.get({
+                    "openai": "OPENAI_BASE_URL", "anthropic": "ANTHROPIC_BASE_URL",
+                }.get(prov, ""), "").strip(),
                 "is_primary": False,
             })
             seen.add((prov, v))
@@ -317,24 +321,24 @@ def openai_messages_to_interactions(messages, model, extra_body=None):
         if th.get("type") == "enabled":
             lvl = str(th.get("level") or "low").lower()
             if lvl in ("minimal", "low", "medium", "high"):
-                gen_cfg["thinking_config"] = {"thinking_level": "low" if lvl == "minimal" else lvl}
+                gen_cfg["thinking_level"] = "low" if lvl == "minimal" else lvl
         elif th.get("type") == "disabled" and norm_model.lower().startswith(("gemini-4", "gemini-3")):
-            gen_cfg["thinking_config"] = {"thinking_level": "low"}
+            gen_cfg["thinking_level"] = "low"
     elif extra.get("reasoning_effort"):
         lvl = str(extra["reasoning_effort"]).lower()
         if lvl in ("minimal", "low", "medium", "high"):
-            gen_cfg["thinking_config"] = {"thinking_level": "low" if lvl == "minimal" else lvl}
+            gen_cfg["thinking_level"] = "low" if lvl == "minimal" else lvl
 
-    # JSON 结构化输出映射
+    # Interactions 的结构化输出格式在请求顶层，独立于 generation_config。
     rf = extra.get("response_format")
     if isinstance(rf, dict):
         rft = str(rf.get("type") or "")
-        if rft == "json_object":
-            gen_cfg["response_mime_type"] = "application/json"
-        elif rft == "json_schema" and isinstance(rf.get("json_schema"), dict):
-            gen_cfg["response_mime_type"] = "application/json"
-            if rf["json_schema"].get("schema"):
-                gen_cfg["response_schema"] = rf["json_schema"]["schema"]
+        schema_spec = rf.get("json_schema")
+        if rft == "json_object" or (rft == "json_schema" and isinstance(schema_spec, dict)):
+            response_format = {"type": "text", "mime_type": "application/json"}
+            if rft == "json_schema" and schema_spec.get("schema"):
+                response_format["schema"] = schema_spec["schema"]
+            payload["response_format"] = response_format
 
     payload["generation_config"] = gen_cfg
     if isinstance(extra.get("tools"), list) and extra["tools"]:
@@ -561,7 +565,13 @@ def chat_completion(model, messages, key=None, timeout=45, extra_body=None, sess
             provider = pc["provider"]
             base_url = pc.get("base_url", "")
     if not cred:
-        raise RuntimeError("缺少 API Key：请在 Web 控制台「设置 / 模型与消耗」页录入 Google AI Studio 或 OpenAI 兼容 Key")
+        raise RuntimeError("缺少 API Key：请在 Web 控制台「设置 / 模型与消耗」页录入模型供应商密钥")
+
+    if provider == "anthropic":
+        from qq_integrations.anthropic import chat_completion as call_anthropic
+
+        return call_anthropic(model, messages, {"key": cred, "base_url": base_url},
+                              timeout=timeout, extra=extra_body)
 
     if provider == "aistudio":
         return _call_aistudio_native(model, messages, cred, base_url=base_url,

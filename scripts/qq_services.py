@@ -571,7 +571,8 @@ def ensure_daemon(cfg):
     port = cfg["daemon_port"]
     if port_open(port):
         return "daemon 已在运行"
-    ws_token = ensure_ws_token()
+    # Deployment tokens are inherited through the environment, not argv.
+    ws_token = "" if os.environ.get("QQBOT_ONEBOT_TOKEN", "").strip() else ensure_ws_token()
     ctl_token = read_token_file("token") or ensure_ctl_token()
     ws_url = protocol_ws_url(cfg)
     _spawn("qq_daemon.py", [

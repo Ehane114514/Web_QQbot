@@ -1,0 +1,17 @@
+.git
+.agents
+.env
+.env.*
+*.env
+**/.env
+**/.env.*
+**/*.env
+!.env.example
+**/__pycache__
+**/*.py[cod]
+**/*.sqlite3
+**/*.log
+data
+tests
+outputs
+work

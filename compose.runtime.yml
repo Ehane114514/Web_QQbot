@@ -1,0 +1,41 @@
+services:
+  app:
+    networks:
+      - default
+      - runtime-control
+    environment:
+      QQBOT_RUNTIME_URL: http://runtime:8080
+      QQBOT_RUNTIME_TOKEN: ${QQBOT_RUNTIME_TOKEN:?Set QQBOT_RUNTIME_TOKEN}
+      QQBOT_PROTOCOL_BACKEND: external_ws
+      QQBOT_ONEBOT_WS_URL: ws://qqbot-${QQBOT_INSTANCE_ID:-default}-onebot:3001
+      QQBOT_ONEBOT_TOKEN: ${QQBOT_ONEBOT_TOKEN:?Set QQBOT_ONEBOT_TOKEN}
+  runtime:
+    image: ${QQBOT_IMAGE:-web-qqbot:local}
+    pull_policy: never
+    command: ["python", "-m", "runtime.controller"]
+    user: "0:0"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    healthcheck:
+      disable: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - runtime-control
+    environment:
+      QQBOT_RUNTIME_NETWORK: ${COMPOSE_PROJECT_NAME:-web-qqbot}_default
+      QQBOT_RUNTIME_INSTANCE_ID: ${QQBOT_INSTANCE_ID:-default}
+      QQBOT_RUNTIME_TOKEN: ${QQBOT_RUNTIME_TOKEN:?Set QQBOT_RUNTIME_TOKEN}
+      QQBOT_NAPCAT_IMAGE: ${QQBOT_NAPCAT_IMAGE:-}
+      QQBOT_SNOWLUMA_IMAGE: ${QQBOT_SNOWLUMA_IMAGE:-}
+      QQBOT_NAPCAT_WEBUI_TOKEN: ${QQBOT_NAPCAT_WEBUI_TOKEN:-}
+      QQBOT_SNOWLUMA_VNC_PASSWORD: ${QQBOT_SNOWLUMA_VNC_PASSWORD:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+networks:
+  runtime-control:
+    internal: true

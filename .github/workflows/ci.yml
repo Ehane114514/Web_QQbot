@@ -1,0 +1,53 @@
+name: Platform checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Unit and contract tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Legacy end-to-end regression
+        run: python tests/test_e2e.py
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose
+        run: docker compose config --quiet
+      - name: Build platform
+        run: docker compose build
+      - name: Start isolated sandbox
+        run: docker compose up -d --wait --wait-timeout 90
+      - name: Verify health and authentication boundary
+        shell: bash
+        run: |
+          curl --fail http://127.0.0.1:39765/health/ready
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:39765/api/v1/platform/instance)" = 401
+      - name: Stop sandbox
+        if: always()
+        run: docker compose down --volumes

@@ -847,6 +847,10 @@ def handle(req):
 
 
 def main():
+    if sys.argv[1:] == ["--platform"]:
+        from qq_integrations.mcp import main as platform_mcp
+
+        return platform_mcp()
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")

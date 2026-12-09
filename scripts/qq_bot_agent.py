@@ -1776,7 +1776,8 @@ OWNER_HELP = (
     "定时 HH:MM 要做的事（每天到点执行，结果私聊发你）| 定时列表 | 删定时 编号\n"
     "安静 [分钟]（默认10：群里不再主动说话，@和回复我仍会答）| 继续\n"
     "暂停 | 恢复（完全停回复，运维用）| 日志 [条数]\n"
-    "转交Antigravity <任务>（或「转交反重力 <任务>」，投递到 Antigravity 任务收件箱接手）\n"
+    "转交 Codex/Claude <工作区ID>：<任务>（提交待审批任务）；Agent任务 <任务ID> 查询结果\n"
+    "转交Antigravity <任务>（投递到旧版 Antigravity 任务收件箱）\n"
     "帮助\n"
     "画图：私聊或群里@我，发「画：描述」或自然说法（帮我画一张/来一张…）即可。\n"
     "让我去群里带话/发通知：直接自然地说就行（比如\"去群里说一声今晚不开播\"、"
@@ -1971,8 +1972,40 @@ def owner_command(msg, daemon=None):
     """私聊主人指令解析；返回 (是否命中, 回复文本)。"""
     import re as _re
     t = str(msg.get("text") or "").strip()
-    if not t or len(t) > 400:
+    if not t:
         return False, ""
+    submit = _re.fullmatch(r"转交\s*(Codex|Claude)(?:\s+Code)?\s+([a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})\s*[:：]\s*(.+)", t, _re.I | _re.S)
+    if submit is None and len(t) > 400:
+        return False, ""
+    lookup = _re.fullmatch(r"Agent任务\s+([a-f0-9]{32})", t, _re.I)
+    if submit or lookup:
+        import sqlite3
+        from qq_integrations.tasks import Queue, TaskError
+
+        if msg.get("chat_type") != "private" or not is_owner(msg):
+            return True, "仅机器人主人可在私聊管理 Agent 任务。"
+        if not os.environ.get("QQBOT_TASK_ADMIN_TOKEN"):
+            return True, "Agent 任务服务尚未启用。"
+        if submit and len(submit[3]) > 16_000:
+            return True, "Agent 任务正文最多 16000 个字符，请缩短后重新转交。"
+        queue = Queue()
+        requester = str(msg["sender_id"])
+        try:
+            if submit:
+                event_id = str(msg.get("message_id") or msg.get("id") or "")
+                if not event_id:
+                    return True, "消息缺少事件标识，任务未创建。"
+                task = queue.create(requester=requester, source="qq", agent=submit[1].lower(),
+                                    workspace_id=submit[2], payload=submit[3],
+                                    idempotency_key=f"qq:{requester}:{event_id}")
+                return True, "Agent 任务 %s 已登记，请在平台审批。" % task["id"]
+            task = queue.info(lookup[1].lower())["task"]
+            if task["source"] != "qq" or task["requester"] != requester:
+                return True, "找不到该任务。"
+            result = (task.get("result") or "")[:700]
+            return True, f"任务 {task['id']}：{task['status']}" + ("\n" + result if result else "")
+        except (TaskError, sqlite3.Error):
+            return True, "任务操作失败，请检查任务标识或平台状态。"
     if _re.fullmatch(r"(帮助|指令|help|菜单)", t, _re.I):
         # 开着自然语言指令识别时提一句「平常说法也行」；关着与从前逐字一致
         return True, (OWNER_HELP + "\n（这些用平常说话的说法也行）"
@@ -2019,17 +2052,23 @@ def owner_command(msg, daemon=None):
         return True, "好啦，恢复正常聊天～"
     if t == "状态":
         d = daemon_status_local()
-        a = _ui_api("/api/agent-status") or {}
+        a = RT.snapshot()
+        ready = any_key_usable()
+        pipe_ok = bool(d.get("ok"))
+        ws_status = "已连接" if d.get("ws_connected") else "断开"
         comp = []
-        comp.append("管道：%s" % ("运行" if d.get("ok") else "停止"))
-        comp.append("WS：%s" % ("已连接" if d.get("ws_connected") else "断开"))
-        comp.append("大脑：%s" % ("运行" if a.get("ok") else "停止"))
+        comp.append("管道：%s" % ("运行" if pipe_ok else "状态不可用"))
+        comp.append("WS：%s" % (ws_status if pipe_ok else "状态不可用"))
+        comp.append("大脑：%s" % ("运行" if ready else "运行（等待配置 API Key）"))
         login = d.get("login") or {}
-        comp.append("账号：%s(%s)" % (login.get("nickname", "?"), login.get("user_id", "?")))
+        account = login.get("user_id")
+        comp.append("账号：%s" % ("%s(%s)" % (login.get("nickname") or "QQ", account)
+                               if account else "未获取"))
         st = d.get("stats") or {}
         comp.append("收%d 触%d 发%d" % (st.get("received", 0), st.get("triggered", 0),
                                          st.get("sent", 0)))
-        comp.append("模型：%s 已处理%s" % (a.get("current_model", "?"), a.get("processed", 0)))
+        model = (a.get("current_model") or "尚未调用") if ready else "待配置 API Key"
+        comp.append("模型：%s 已处理%s" % (model, a.get("processed", 0)))
         comp.append("已暂停：%s" % ("是" if a.get("paused") else "否"))
         return True, "\n".join(comp)
     if t == "用量":
@@ -11524,6 +11563,11 @@ def _daily_review_once(daemon):
 def _backup_data():
     """每日数据快照：按统一清单（用户可在备份设置勾选范围）复制到配置目录
     （空=默认 backups/），保留天数与份数双条件清理。密钥类文件不备份。"""
+    if getattr(C, "PLATFORM_MODE", False):
+        from qq_platform_data import scheduled_backup
+
+        scheduled_backup()
+        return
     import shutil
     cfg = C.load_app_config()
     names = C.backup_files_for(cfg)

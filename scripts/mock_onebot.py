@@ -4,7 +4,6 @@
 
 功能：
   1. WS 服务端（默认 ws://127.0.0.1:3300）：完成 RFC 6455 握手并收发 text 帧
-     （配套 qq_daemon.py 的客户端不校验 Sec-WebSocket-Accept，故握手响应省略该头）
   2. HTTP 控制 API（默认 127.0.0.1:18000）：
      POST /inject {event}   -> 向已连接的 WS 客户端推送一条事件（模拟 QQ 消息）
      GET  /sent             -> 返回已收到的 OneBot 动作列表（send_group_msg 等）
@@ -16,6 +15,7 @@
 
 import argparse
 import base64
+import hashlib
 import http.server
 import json
 import os
@@ -79,8 +79,11 @@ class MockOneBot:
             for line in head.split("\r\n"):
                 if line.lower().startswith("sec-websocket-key:"):
                     key = line.split(":", 1)[1].strip()
-            # 配套客户端不校验 Accept，返回占位值即可完成握手
-            accept = base64.b64encode(("mock-" + key).encode()).decode()[:24]
+            if not key or not key.isascii():
+                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            digest = hashlib.sha1((key + WS_MAGIC_GUID).encode("ascii")).digest()
+            accept = base64.b64encode(digest).decode("ascii")
             resp = (
                 "HTTP/1.1 101 Switching Protocols\r\n"
                 "Upgrade: websocket\r\n"

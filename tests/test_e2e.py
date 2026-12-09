@@ -75,6 +75,20 @@ class MockAIGatewayHandler(http.server.BaseHTTPRequestHandler):
 
         # 1) Google AI Studio Native /v1beta/interactions
         if self.path.endswith("/v1beta/interactions"):
+            gen_cfg = body.get("generation_config") or {}
+            misplaced = next((field for field in (
+                "thinking_config", "response_mime_type", "response_schema"
+            ) if field in gen_cfg), None)
+            if misplaced:
+                data = json.dumps({"error": {"message": (
+                    f"Unknown parameter '{misplaced}' at 'generation_config'."
+                )}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             model = str(body.get("model") or "")
             rf = body.get("response_format") or {}
             tools = body.get("tools") or []
@@ -121,8 +135,7 @@ class MockAIGatewayHandler(http.server.BaseHTTPRequestHandler):
                     "usage": {"input_tokens": 20, "output_tokens": 30, "total_tokens": 50},
                 }
             else:
-                gen_cfg = body.get("generation_config") or {}
-                if gen_cfg.get("response_mime_type") == "application/json":
+                if rf.get("type") == "text" and rf.get("mime_type") == "application/json":
                     out_txt = json.dumps({"reply": "你好呀！我是接入了 Google AI Studio 的机器人～", "react": ""}, ensure_ascii=False)
                 else:
                     out_txt = "你好呀！我是接入了 Google AI Studio 的机器人～"
@@ -212,7 +225,7 @@ def step1_syntax_and_js():
         try:
             r = subprocess.run(
                 [node_bin, "-e", f"const fs=require('fs'); new Function(fs.readFileSync({json.dumps(tf_path)},'utf8'));"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
             )
             assert r.returncode == 0, "前端 JS 语法错误: " + (r.stderr or r.stdout)
             print("  ✓ Web 控制台内嵌 JavaScript 语法通过 node 编译校验")
@@ -244,6 +257,31 @@ def step2_ai_providers_unit(gw_url):
     )
     assert st == 200 and "Google AI Studio" in data["choices"][0]["message"]["content"], data
     print("  ✓ Google AI Studio 原生对话 + 多模态图片 (image/jpg->image/jpeg) 通过")
+
+    # 覆盖真实 QQ 回复的推理选项及 JSON 输出约定，校验经过 HTTP 发送的请求。
+    schema = {"type": "object", "properties": {"reply": {"type": "string"}},
+              "required": ["reply"]}
+    for level, response_format in (
+        ("high", {"type": "json_object"}),
+        ("low", {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}),
+    ):
+        status, result = AI.chat_completion(
+            "gemini-4-hydrogen", [{"role": "user", "content": "请用 JSON 回复"}],
+            key={"key": "test_gemini_key", "provider": "aistudio", "base_url": gw_url},
+            extra_body={"thinking": {"type": "enabled", "level": level},
+                        "response_format": response_format},
+        )
+        assert status == 200, result
+        reply = json.loads(result["choices"][0]["message"]["content"])
+        assert "Google AI Studio" in reply["reply"], reply
+        path, _, request = MockAIGatewayHandler.requests_log[-1]
+        assert path == "/v1beta/interactions", path
+        assert request["generation_config"]["thinking_level"] == level, request
+        assert request["response_format"]["type"] == "text", request
+        assert request["response_format"]["mime_type"] == "application/json", request
+        if response_format["type"] == "json_schema":
+            assert request["response_format"]["schema"] == schema, request
+    print("  ✓ Google AI Studio 原生推理参数和结构化回复请求格式通过")
 
     # Google AI Studio 原生生图
     with tempfile.TemporaryDirectory() as td:
@@ -307,12 +345,12 @@ def step3_full_stack_sandbox_and_mcp(gw_url):
     pathlib.Path(td, "model_chain.json").write_text(
         json.dumps({"models": ["gemini-4-hydrogen"]}), encoding="utf-8"
     )
-    env = dict(os.environ, QQBOT_DATA_DIR=td)
+    env = dict(os.environ, QQBOT_DATA_DIR=td, PYTHONIOENCODING="utf-8")
 
     try:
         r = subprocess.run(
             [sys.executable, str(ROOT / "run_web.py"), "--sandbox", "--daemonize", "--no-browser"],
-            env=env, capture_output=True, text=True, timeout=35,
+            env=env, capture_output=True, text=True, encoding="utf-8", timeout=35,
         )
         assert r.returncode == 0, r.stdout + "\n" + r.stderr
         ui_token = pathlib.Path(td, "ui_token").read_text(encoding="utf-8").strip()
@@ -422,7 +460,7 @@ def step3_full_stack_sandbox_and_mcp(gw_url):
         ]) + "\n"
         mr = subprocess.run(
             [sys.executable, str(SCRIPTS / "qq_mcp_server.py")],
-            input=mcp_reqs, env=env, capture_output=True, text=True, timeout=15,
+            input=mcp_reqs, env=env, capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
         assert mr.returncode == 0, mr.stderr
         resps = [json.loads(ln) for ln in mr.stdout.splitlines() if ln.strip()]
@@ -449,6 +487,9 @@ def step3_full_stack_sandbox_and_mcp(gw_url):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     step1_syntax_and_js()
     gw_port = free_port()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", gw_port), MockAIGatewayHandler)

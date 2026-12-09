@@ -1,0 +1,35 @@
+services:
+  app:
+    environment:
+      QQBOT_PROTOCOL_BACKEND: external_ws
+      QQBOT_ONEBOT_WS_URL: ws://snowluma:3001
+      QQBOT_ONEBOT_TOKEN: ${QQBOT_ONEBOT_TOKEN:?Set the OneBot token}
+  snowluma:
+    image: ${QQBOT_SNOWLUMA_IMAGE:-motricseven7/snowluma:latest}
+    restart: unless-stopped
+    shm_size: 1gb
+    security_opt:
+      - seccomp=unconfined
+    cap_add:
+      - SYS_PTRACE
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 1048576
+    environment:
+      SNOWLUMA_WEBUI_HOST: 0.0.0.0
+      SNOWLUMA_WEBUI_PORT: "5099"
+      VNC_PASSWD: ${QQBOT_SNOWLUMA_VNC_PASSWORD:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${QQBOT_SNOWLUMA_WEBUI_PORT:-5099}:5099"
+      - "127.0.0.1:${QQBOT_SNOWLUMA_NOVNC_PORT:-6081}:6081"
+    volumes:
+      - snowluma-data:/app/data
+      - snowluma-config:/app/.config
+      - snowluma-local:/app/.local/share
+
+volumes:
+  snowluma-data:
+  snowluma-config:
+  snowluma-local:

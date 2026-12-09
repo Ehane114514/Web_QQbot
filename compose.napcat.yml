@@ -1,0 +1,25 @@
+services:
+  app:
+    environment:
+      QQBOT_PROTOCOL_BACKEND: external_ws
+      QQBOT_ONEBOT_WS_URL: ws://napcat:3001
+      QQBOT_ONEBOT_TOKEN: ${QQBOT_ONEBOT_TOKEN:?Set the OneBot token}
+  napcat:
+    image: ${QQBOT_NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
+    restart: unless-stopped
+    shm_size: 1gb
+    environment:
+      MODE: ws
+      WS_ENABLE: "true"
+      WEBUI_TOKEN: ${QQBOT_NAPCAT_WEBUI_TOKEN:?Set the NapCat WebUI token}
+      NAPCAT_UID: ${NAPCAT_UID:-1000}
+      NAPCAT_GID: ${NAPCAT_GID:-1000}
+    ports:
+      - "127.0.0.1:${QQBOT_NAPCAT_WEBUI_PORT:-6099}:6099"
+    volumes:
+      - napcat-config:/app/napcat/config
+      - napcat-qq:/app/.config/QQ
+
+volumes:
+  napcat-config:
+  napcat-qq:
