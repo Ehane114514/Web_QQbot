@@ -1,127 +1,75 @@
-# Web QQBot — 独立 Web 与 Docker 平台
+# Web QQBot
 
-本次重构增加 Docker 平台运行模式、Web 登录会话、受限协议容器管理、通用 Agent 任务队列，以及 Anthropic Messages 适配。现有机器人、人设、记忆和沙盒功能继续复用。
+在浏览器里管理 QQ 机器人。Web 控制台负责模型、人设、记忆、群聊和私聊规则；Linux QQ 通过 SnowLuma 或 NapCat 接入。每个 Docker Compose 项目运行一套机器人，有独立的网络和数据卷。平台支持 Linux Docker Engine 和使用 Linux 容器的 Windows Docker Desktop。
 
-## Docker 快速开始
+## 第一次运行：在沙盒里试聊
 
-安装 Docker Engine（Linux）或 Docker Desktop 的 Linux 容器模式（Windows），在本仓库目录执行：
+在装有 Docker Compose 的机器上执行：
 
 ```sh
+git clone https://github.com/Ehane114514/Web_QQbot.git
+cd Web_QQbot
 docker compose up -d --build --wait
 docker compose exec -T app cat /data/ui_token
 ```
 
-打开 `http://127.0.0.1:39765`，使用第二条命令在本机显示的管理员令牌登录。该令牌用于首次浏览器会话认证，请勿分享。默认运行 Mock 沙盒；接入真实 QQ 需要按协议部署文档配置并扫码。
+用最后一条命令显示的管理员令牌登录[本机控制台](http://127.0.0.1:39765)。默认启动 MockOneBot，无需 QQ 账号。在「设置 → 通用」把主人 QQ 设为一个沙盒测试号（例如 `10001`），再进入「沙盒试聊」，选择私聊模式，用同一发送者号码点击「查状态」。回复会显示消息管道和机器人的运行状态。这条指令无需模型 Key。
 
-- [平台部署、数据迁移与恢复](docs/platform.md)
-- [NapCat / SnowLuma 与运行时控制器](docs/runtime.md)
-- [Codex / Claude Code、MCP / Skill 与 Anthropic API](docs/integrations.md)
+要让机器人生成 AI 回复：
 
-每个 Compose 项目运行一套完整机器人；部署多套时使用不同项目名、实例 ID、Web 端口和独立数据卷。页面中的协议容器管理控制当前机器人对应的协议端。
+1. 打开「设置 → 模型与消耗」，选择供应商，粘贴 API Key 并点击「添加 Key」。Google AI Studio 可直接选择「Google AI Studio（原生）」。使用自定义 OpenAI 兼容网关时，还需填写 Base URL。
+2. 要指定模型，点击已添加 Key 卡片上的「配置模型」。可以一键填入建议模型，也可以手动输入供应商的模型 ID。推理强度可沿用默认值；上下文和最大输出在「高级选项」中。同名模型在不同 Key 之间共享推理设置。
+3. 回到「沙盒试聊」，发一句普通消息检查回复。要配置备用模型和切换顺序，打开「模型管理」。
+
+日常管理也在同一个控制台中完成。在「人设与风格」调整回复口吻，在「群消息」和「私聊消息」设置响应范围，在「实例与容器」查看组件状态、启停机器人或审批任务。
+
+## 接入真实 QQ
+
+将 [.env.example](.env.example) 复制为仓库根目录的 `.env`，设置随机的 `QQBOT_ONEBOT_TOKEN`。选择下表中的一种协议端，在仓库根目录运行对应命令。需要指定已取得的协议镜像时，可设置 `QQBOT_SNOWLUMA_IMAGE` 或 `QQBOT_NAPCAT_IMAGE`。
+
+| 协议端 | 启动命令 | 首次登录 |
+| --- | --- | --- |
+| SnowLuma | `docker compose -f compose.yml -f compose.snowluma.yml up -d --build --wait` | 在 [noVNC](http://127.0.0.1:6081/) 登录 Linux QQ，再打开 [SnowLuma 管理页](http://127.0.0.1:5099/)。VNC 密码可通过 `QQBOT_SNOWLUMA_VNC_PASSWORD` 设置。 |
+| NapCat | `docker compose -f compose.yml -f compose.napcat.yml up -d --build --wait` | 先在 `.env` 设置独立的 `QQBOT_NAPCAT_WEBUI_TOKEN`，再用它进入 [NapCat WebUI](http://127.0.0.1:6099/webui) 扫码。 |
+
+在协议管理页启用 **OneBot v11 正向 WebSocket 服务端**，监听 `0.0.0.0:3001`，路径为 `/`，Access Token 与 `QQBOT_ONEBOT_TOKEN` 保持一致。平台会通过 Compose 网络连接协议端。回到控制台「状态」，确认 WebSocket 已连接且登录账号正确，再把主人 QQ 改为自己的实际号码，设置私聊白名单，用获准的 QQ 号给机器人发一条消息。
+
+若已有 OneBot 服务，可配置外部 WebSocket 地址。要从网页启停协议容器，可启用独立的运行时控制器。多实例部署时，每套使用不同的 Compose 项目名、实例 ID 和宿主端口。[协议接入与容器管理](docs/runtime.md) · [多实例、备份与迁移](docs/platform.md)
+
+## 从 QQ 把任务交给 Codex 或 Claude Code
+
+在平台设置实际主人 QQ，并按[接入指南](docs/integrations.md)配置任务令牌。宿主 Connector 与平台使用相同的 `QQBOT_CONNECTOR_TOKEN`。在装有相应 CLI 且已登录的宿主机运行 Connector，将工作区 ID（如 `project-a`）绑定到允许访问的本地目录。随后可以在主人私聊中发送：
+
+```text
+转交 Codex project-a：概括这个项目的启动步骤
+```
+
+在 Web 控制台「实例与容器」审批任务后，匹配的 Connector 会领取任务、运行 CLI 并回传结果。可选 Hook 记录会话开始和结束事件；只读 MCP 提供 `task_list` 和 `task_status`，配套 Skill 说明如何在 Agent 会话中查询进度。[Connector 启动与 Hook 配置](docs/integrations.md) · [任务查询 Skill](skills/web-qqbot-tasks/SKILL.md)
+
+## 模型接口与 Anthropic Messages
+
+| 使用场景 | 配置方式 |
+| --- | --- |
+| 让 QQ 机器人调用模型 | 在「模型与消耗」添加 Google AI Studio 原生、OpenAI 兼容或 Anthropic Messages 凭据；在模型条目中选择对应 Key。 |
+| 让外部客户端调用平台 | 配置 Anthropic 格式的上游、独立网关密钥 `QQBOT_MESSAGES_API_KEY`，并用 `QQBOT_MESSAGES_MODELS` 指定允许的模型。客户端向平台的 `POST /v1/messages` 发送请求，`x-api-key` 使用网关密钥。 |
+
+Messages 网关支持原生 Messages JSON、工具内容块和 SSE 流式回复。开放的端点、支持的请求字段及环境变量见 [Anthropic API 接入说明](docs/integrations.md#anthropic-messages)。
+
+## 本机运行与开发验证
+
+也可以直接运行 `python run_web.py --sandbox` 启动本机沙盒，或用 `python run_web.py` 启动本机控制台。Antigravity 用户可从仓库工作区使用[内置插件](.agents/plugins/agy-qq-bot)，或运行 `python install_plugin.py` 安装到用户配置目录。
+
+实机验证覆盖 Windows Docker Desktop 上的 SnowLuma 文本私聊：白名单账号发来的 QQ 消息触发 Google AI Studio 模型，机器人发出回复并取得 OneBot 消息 ID。NapCat 登录、真实图片及语音收发仍待单独验证。
+
+CI 使用 Python 3.12 和 Node.js 22。安装 Node.js 后，端到端测试还会检查控制台内嵌 JavaScript 的语法。在仓库根目录执行：
 
 ```sh
 python -m unittest discover -s tests -p "test_*.py" -v
 python tests/test_e2e.py
 ```
 
-仓库附带 Windows/Linux 测试与 Docker 构建工作流。具体实机验收状态以交付报告为准；Mock 测试不代表真实 QQ 登录或付费模型已验证。
-
----
-
-## 旧版使用说明
-
-以下保留原有本机启动、Antigravity 插件和功能介绍；Docker 平台部署优先参考上面的新文档。
-
-# AGY QQ Bot — 跨平台 Web 应用 & Antigravity 插件版 AI QQ 机器人
-
-基于 [Pigeon2333/zcode-qq-bot](https://github.com/Pigeon2333/zcode-qq-bot) 深度移植与增强的跨平台（Linux / macOS / Windows）自治 QQ 机器人。既可作为**零外部依赖的独立 Web 应用**直接在浏览器运行管理，也可作为 **Google Antigravity 插件**通过侧栏面板与 MCP 工具双向协同。
-
----
-
-## 核心特性
-
-1. **原生独立 Web 应用 + 在线沙盒试聊**
-   - 无需安装桌面 GUI 依赖（零第三方强制依赖，Python 3 标准库即可运行），一条命令启动完整 Web 管理控制台。
-   - 内置 **「沙盒试聊」** 页面与 `MockOneBot` 模拟协议端：未登录真实 QQ 前即可在浏览器内直接测试私聊、群聊 `@`、主人遥控指令、人设切换、长期记忆、生图与工具调用。
-2. **原生 Google AI Studio + OpenAI 全栈兼容**
-   - **Google AI Studio 原生接口 (`aistudio`)**：直连 `/v1beta/interactions`，原生支持 `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-carbon` / `gemini-3.5-flash-lite` 对话与多模态识图、`gemini-nano-banana-2.1` 生图、`gemini-3.8-flash-tts` 表现力语音合成、以及 `google_search` 实时联网增强（Grounding）。
-   - **Google AI Studio OpenAI 兼容层 (`gemini`)**：直连 `/v1beta/openai/chat/completions`。
-   - **完整 OpenAI 兼容生态 (`openai` / `deepseek` / `siliconflow` / `openrouter` / `custom`)**：支持 `/chat/completions`、`/images/generations`（`b64_json` & `url`）、`/audio/speech`，并支持开启**本地/局域网网关接入**（如 Ollama `http://127.0.0.1:11434/v1`、vLLM、OneAPI、NewAPI、CLIProxyAPI）。
-3. **完整继承原版拟人化与自治能力**
-   - 多人设卡片与按群/好友独立路由、群聊氛围自进化学习、按话题检索的长期记忆流。
-   - 多模型降级链、按用途选模型（回复 / 接话门控 / 意图判定 / 记忆提炼）、三层表情包库与表情回应。
-   - 工具循环（网页正文读取、定时任务、群管禁言/撤回/公告、任务沙箱、设备操控动态授权码）及扩展插件市场（热榜速览、群签到、风格学习、聊天记录导入、B 站订阅等）。
-4. **Google Antigravity 双向联动（可选插件模式）**
-   - **MCP 客户端桥**：自动发现并复用本机 `~/.gemini/config/` 已安装的 Antigravity MCP 服务。
-   - **MCP 服务端 & SEP-1865 侧栏面板**：内置 `.agents/plugins/agy-qq-bot` 工作区插件，提供 `open_qq_console`、`qq_power`、`qq_status`、`qq_send`、`qq_inject`、`qq_inbox_list`、`qq_task_done` 等 15 个 MCP 工具；QQ 里发「`转交Antigravity：<任务>`」即可投递至收件箱并自动拉起后台会话。
-
----
-
-## 快速开始
-
-### 1. 作为独立 Web 应用启动（推荐）
-
-```bash
-cd /home/atsuki/.gemini/antigravity/scratch/agy-qq-bot
-
-# 模式 A：一键启动 Web 控制台 + 内置沙盒模拟器 + 机器人核心（免 QQ 即刻在浏览器对话）
-python3 run_web.py --sandbox
-
-# 模式 B：仅启动 Web 控制台（在网页上配置好 Key 与协议后端后再点启动）
-python3 run_web.py
-
-# 后台常驻启动 / 查看状态 / 全部停止
-python3 run_web.py --sandbox --daemonize
-python3 run_web.py --status
-python3 run_web.py --stop
-```
-
-终端会输出带安全令牌的控制台链接（形如 `http://127.0.0.1:39765/?tk=...`）：
-1. 打开 **设置 → 模型与消耗**，选择 `Google AI Studio（原生）` 或 `OpenAI` / `自定义 OpenAI 兼容`，填入 API Key（也可直接设置环境变量 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`）。
-2. 打开左侧 **沙盒试聊**，即可立即与机器人对话测试！
-
-### 2. 接入真实 QQ（推荐：VNC + SnowLuma 远程桌面协议容器）
-
-本项目已原生内置 **VNC + SnowLuma (`TomyJan/SnowLuma`)** 协议后端（Linux 默认启用），完美解决容器内 Linux QQ 扫码登录与跨容器图片/语音收发问题：
-
-1. 打开 Web 控制台左侧 **「框架管理」**，可见 **🖥 VNC + SnowLuma 协议控制台** 卡片。
-2. 点击卡片内 **「一键拉起容器 (`compose up -d`)」**（或点「仅生成 compose 文件」后在终端启动 `~/.agy-qq-bot/snowluma/docker-compose.yml`；也支持填写远程服务器 IP 连接远端已部署的 VNC + SnowLuma 实例）。
-3. 点击 **「🖥 打开 noVNC 远程桌面（扫码登录 QQ）」**（默认 `:6081`），粘贴卡片上生成的 VNC 密码，在浏览器远程桌面中扫码登录 Linux QQ。
-4. 点击 **「⚙ 打开 SnowLuma WebUI (`:5099`)」**（卡片可从容器日志自动提取初始密码），确认开启 OneBot v11 正向 WebSocket Server（端口 `3001`，Access Token 粘贴卡片复制的 Token）。
-5. 机器人会自动连通 `ws://<host>:3001`，且生图、表情包与 TTS 语音会自动走标准 `base64://` 跨容器传输，无需担心宿主机与容器路径不一致。
-
-（此外在「框架管理」中也保留了通用外部 OneBot v11 模式，兼容 Lagrange、NapCat Docker 等任意 OneBot v11 实现。）
-
-### 3. 在 Antigravity 中作为插件使用
-
-- **工作区自动发现**：在 Antigravity 中将本项目目录 `/home/atsuki/.gemini/antigravity/scratch/agy-qq-bot` 设为当前活跃工作区，内置的 `.agents/plugins/agy-qq-bot` 插件会自动生效。
-- **全局安装（可选）**：若希望在任意工作区使用，执行 `python3 install_plugin.py` 即可安装至 `~/.gemini/config/plugins/agy-qq-bot`。
-
----
-
-## 目录结构
-
-```text
-agy-qq-bot/
-├── run_web.py                 # 独立 Web 应用一键启动器与运维 CLI
-├── install_plugin.py          # 可选：安装为全局 Antigravity 插件辅助脚本
-├── scripts/
-│   ├── qq_ai_providers.py     # Google AI Studio 原生 + OpenAI 全栈多模态适配层
-│   ├── qq_admin_ui.py         # Web 管理控制台 + 在线沙盒试聊 (:39765)
-│   ├── qq_daemon.py           # OneBot v11 WebSocket 消息管道 (:39763)
-│   ├── qq_bot_agent.py        # 自治 Agent 大脑（模型链/记忆/人设/工具循环, :39764）
-│   ├── qq_services.py         # 跨平台进程生命周期与多协议后端管理
-│   ├── qq_tts.py              # 多引擎语音合成（Gemini 3.8 TTS / OpenAI / Edge / GSV）
-│   ├── qq_mcp.py              # MCP 客户端桥（自动发现 Antigravity 已装 MCP 服务）
-│   ├── qq_mcp_server.py       # Antigravity MCP 服务器 + SEP-1865 面板资源
-│   └── mock_onebot.py         # 内置 OneBot v11 模拟服务端（免 QQ 联调）
-├── .agents/plugins/agy-qq-bot/# Antigravity 原生插件包（plugin.json / MCP / Skill / Rules）
-├── market/                    # 内置扩展插件市场包
-└── tests/                     # 端到端自动化验证脚本
-```
-
----
+[CI 工作流](.github/workflows/ci.yml) 在 Windows 和 Linux 上运行 Python 测试，并在 Linux 上构建镜像、启动沙盒、检查健康状态与管理接口认证。
 
 ## 致谢与许可证
 
-本项目基于 [Pigeon2333/zcode-qq-bot](https://github.com/Pigeon2333/zcode-qq-bot)（作者：从不咕咕的鸽纸）改造开发，遵循原项目 [PolyForm Noncommercial 1.0.0](./LICENSE) 许可证（允许个人学习、研究、修改与非商业分发，保留许可证声明；禁止商业用途）。
+本项目基于从不咕咕的鸽纸的 [Pigeon2333/zcode-qq-bot](https://github.com/Pigeon2333/zcode-qq-bot) 改造，遵循 [PolyForm Noncommercial 1.0.0](LICENSE)。
