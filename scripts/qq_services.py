@@ -636,6 +636,34 @@ def _extract_snowluma_webui_pwd(logs_text):
     return ""
 
 
+def snowluma_sync_ws_token(cfg=None):
+    """从 SnowLuma 容器配置目录读取实际 wsServers accessToken 并同步至 ws_token。"""
+    cfg = cfg or C.load_app_config()
+    if protocol_backend(cfg) != "snowluma":
+        return False, "当前非 SnowLuma 模式"
+    ws_port = int(cfg.get("snowluma_ws_port") or 3001)
+    cfg_dir = snowluma_compose_dir() / "data" / "config"
+    if not cfg_dir.is_dir():
+        return False, "SnowLuma 配置目录尚未生成"
+    cands = sorted(cfg_dir.glob("onebot_*.json")) + [cfg_dir / "onebot.json"]
+    for fp in cands:
+        if not fp.is_file():
+            continue
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for srv in ((data.get("networks") or {}).get("wsServers") or []):
+            if not isinstance(srv, dict):
+                continue
+            if int(srv.get("port") or 3001) == ws_port and str(srv.get("accessToken") or "").strip():
+                tok = str(srv["accessToken"]).strip()
+                if read_token_file("ws_token") != tok:
+                    write_token_file("ws_token", tok)
+                return True, f"已同步 SnowLuma WS Token（来源 {fp.name}）"
+    return False, "未在 SnowLuma 配置中找到匹配的 wsServers accessToken"
+
+
 def snowluma_status(cfg=None):
     cfg = cfg or C.load_app_config()
     host = str(cfg.get("snowluma_host") or "127.0.0.1").strip() or "127.0.0.1"

@@ -4374,6 +4374,9 @@ class UiHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return self._reply(200, {"ok": True, "paused": paused})
+        if u.path == "/api/napcat-token-sync":
+            ok, msg = S.snowluma_sync_ws_token(C.load_app_config())
+            return self._reply(200, {"ok": bool(ok), "msg": msg})
         if u.path == "/api/pin-model":
             # 转发 agent /admin/pin-model（立即使用/取消锁定），原样回传其响应
             try:
