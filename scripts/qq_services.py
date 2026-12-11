@@ -679,15 +679,57 @@ def snowluma_status(cfg=None):
     }
 
 
+def _first_free_port(start_port, span=20):
+    p = int(start_port)
+    for cand in range(p, p + span):
+        if not port_open(cand):
+            return cand
+    return p
+
+
+def _ensure_snowluma_image_tag(docker_bin, img):
+    try:
+        chk = subprocess.run([docker_bin, "image", "inspect", img],
+                             capture_output=True, text=True, timeout=4, creationflags=CREATE_NO_WINDOW)
+        if chk.returncode == 0:
+            return
+        repo = img.split(":")[0]
+        lst = subprocess.run([docker_bin, "images", "--format", "{{.ID}}", repo],
+                             capture_output=True, text=True, timeout=4, creationflags=CREATE_NO_WINDOW)
+        ids = [x.strip() for x in (lst.stdout or "").splitlines() if x.strip()]
+        if ids:
+            subprocess.run([docker_bin, "tag", ids[0], img],
+                           capture_output=True, text=True, timeout=4, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def snowluma_docker_action(cfg=None, action="up"):
     cfg = cfg or C.load_app_config()
+    docker_bin = shutil.which("docker")
+    cname = str(cfg.get("snowluma_container") or "agy-snowluma").strip()
+    if action == "up" and docker_bin:
+        img = str(cfg.get("snowluma_image") or "motricseven7/snowluma:latest").strip()
+        _ensure_snowluma_image_tag(docker_bin, img)
+        # 若容器未运行且目标端口已被本机其他进程占用，自动顺延到下一个空闲端口
+        st_chk = subprocess.run([docker_bin, "inspect", "-f", "{{.State.Running}}", cname],
+                                capture_output=True, text=True, timeout=4, creationflags=CREATE_NO_WINDOW)
+        running = (st_chk.returncode == 0 and st_chk.stdout.strip() == "true")
+        if not running:
+            changed = False
+            for k, dft in (("snowluma_novnc_port", 6081), ("snowluma_webui_port", 5099),
+                           ("snowluma_http_port", 3000), ("snowluma_ws_port", 3001)):
+                cur_p = int(cfg.get(k) or dft)
+                if port_open(cur_p):
+                    cfg[k] = _first_free_port(cur_p + 1)
+                    changed = True
+            if changed:
+                cfg = C.save_app_config(cfg)
     yml_file = snowluma_write_compose(cfg)
     if action == "write_compose":
         return {"ok": True, "compose_path": yml_file, "message": f"已生成 {yml_file}"}
-    docker_bin = shutil.which("docker")
     if not docker_bin:
         return {"ok": False, "error": "当前环境未检测到 docker 命令"}
-    cname = str(cfg.get("snowluma_container") or "agy-snowluma").strip()
     try:
         if action == "up":
             r = subprocess.run([docker_bin, "compose", "-f", yml_file, "up", "-d"],
@@ -695,7 +737,7 @@ def snowluma_docker_action(cfg=None, action="up"):
                                timeout=180, creationflags=CREATE_NO_WINDOW)
             if r.returncode != 0:
                 return {"ok": False, "error": ((r.stderr or r.stdout or "docker compose up 失败").strip())[:400]}
-            return {"ok": True, "message": "SnowLuma + noVNC 容器已启动"}
+            return {"ok": True, "message": f"SnowLuma + noVNC 容器已启动（noVNC :{cfg.get('snowluma_novnc_port', 6081)} / WebUI :{cfg.get('snowluma_webui_port', 5099)}）"}
         if action in ("stop", "restart"):
             r = subprocess.run([docker_bin, action, cname], capture_output=True, text=True,
                                timeout=45, creationflags=CREATE_NO_WINDOW)

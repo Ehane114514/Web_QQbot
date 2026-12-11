@@ -1037,6 +1037,16 @@ async function vBackend() {
       <a class="act mini" style="text-decoration:none" href="${esc(sl.novnc_url || "#")}" target="_blank">打开 noVNC 远程桌面</a>
       <a class="act ghost mini" style="text-decoration:none" href="${esc(sl.webui_url || "#")}" target="_blank">打开 SnowLuma WebUI</a>
       <button class="act ghost mini" onclick="apiPost('/api/snowluma/action',{action:'up'},'容器启动请求已执行').then(vBackend)">拉起容器</button>
+      <button class="act ghost danger mini" onclick="apiPost('/api/snowluma/action',{action:'stop'},'容器已停止').then(vBackend)">停止容器</button>
+    </div>
+    <div class="form-grid" style="margin-top:10px">
+      <label class="k">镜像 <input id="sl-img" value="${esc(c.snowluma_image || "motricseven7/snowluma:latest")}" /></label>
+      <label class="k">noVNC 端口 <input id="sl-novnc" type="number" value="${esc(c.snowluma_novnc_port || 6081)}" /></label>
+      <label class="k">WebUI 端口 <input id="sl-webui" type="number" value="${esc(c.snowluma_webui_port || 5099)}" /></label>
+      <label class="k">WS 端口 <input id="sl-ws" type="number" value="${esc(c.snowluma_ws_port || 3001)}" /></label>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="act ghost mini" onclick="apiPost('/api/app-config',{snowluma_image:$('#sl-img').value.trim(),snowluma_novnc_port:parseInt($('#sl-novnc').value)||6081,snowluma_webui_port:parseInt($('#sl-webui').value)||5099,snowluma_ws_port:parseInt($('#sl-ws').value)||3001},'SnowLuma 配置已保存').then(vBackend)">保存 SnowLuma 配置</button>
     </div>
   </div>` : "";
 

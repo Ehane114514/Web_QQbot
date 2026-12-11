@@ -4961,7 +4961,7 @@ def main():
         # UI 孤儿 + 新版 UI）可同时 bind 同一端口，请求被随机路由到其中一个
         # ——页面从新进程加载、保存 POST 却打到旧进程，前端必现「网络错误」。
         # 独占绑定：第二个实例启动即失败，冲突在日志里立刻可见。
-        allow_reuse_address = False
+        allow_reuse_address = (os.name != "nt")
 
         def server_bind(self):
             if os.name == "nt":
