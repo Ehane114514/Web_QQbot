@@ -916,7 +916,7 @@ async function vPlugins() {
       return `<div class="card">
         <div class="row" style="justify-content:space-between">
           <div><b>${esc(m.title || m.name)}</b> <span class="badge">v${esc(m.version || "")}</span> <span class="k">${esc(m.desc || "")}</span></div>
-          <button class="act mini" onclick="apiPost('/api/plugins/market-install',{name:'${esc(m.name)}'},'安装完成').then(vPlugins)">${ins ? "重新安装" : "安装"}</button>
+          <button class="act mini" onclick="runTask('安装插件 ${esc(m.title || m.name)}','/api/plugins/market-install',{name:'${esc(m.name)}'}).then(vPlugins)">${ins ? "重新安装" : "安装"}</button>
         </div>
       </div>`;
     }).join("") || '<div class="card k">市场目录为空</div>';

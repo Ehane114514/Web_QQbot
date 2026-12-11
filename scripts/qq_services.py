@@ -141,6 +141,7 @@ def _spawn(script, args, log_name):
             env=env,
             stdout=logf,
             stderr=subprocess.STDOUT,
+            start_new_session=(os.name != "nt"),
             creationflags=CREATE_NO_WINDOW,
         )
 
