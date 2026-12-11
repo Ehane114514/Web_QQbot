@@ -25,10 +25,10 @@ PLATFORM_MODE = os.environ.get("QQBOT_PLATFORM_MODE") == "1"
 
 # 脚本目录（本文件所在目录），所有业务脚本与其同级
 SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
-# 数据目录（用户家目录下）
-# 数据目录：默认 ~/.agy-qq-bot；可用环境变量 QQBOT_DATA_DIR 覆盖
-DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
-    os.path.expanduser("~"), ".agy-qq-bot")
+# 默认 ~/.agy-qq-bot。相对的 QQBOT_DATA_DIR 以启动时的工作目录为基准。
+DATA_DIR = os.path.abspath(
+    os.environ.get("QQBOT_DATA_DIR") or os.path.join(os.path.expanduser("~"), ".agy-qq-bot")
+)
 DATA_ROOT = pathlib.Path(DATA_DIR)
 
 APP_VERSION = "0.6.0-agy"      # 发布版本号（Antigravity Web/Plugin 增强版）

@@ -34,6 +34,7 @@ class Supervisor:
             self.children[name] = subprocess.Popen(
                 [sys.executable, "-u", str(SCRIPTS / script), *args],
                 cwd=SCRIPTS,
+                env=dict(os.environ, QQBOT_DATA_DIR=C.DATA_DIR),
                 stdout=None if name == "ui" else log,
                 stderr=subprocess.STDOUT,
                 start_new_session=(os.name != "nt"),

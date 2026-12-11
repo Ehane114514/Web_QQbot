@@ -236,6 +236,8 @@ def _spawn(script, args, log_name):
             log_path.replace(old)
     except OSError:
         pass
+    # 子进程切换到脚本目录后，仍使用启动器解析出的数据目录。
+    env = dict(os.environ, QQBOT_DATA_DIR=C.DATA_DIR)
     logf = open(log_path, "a", encoding="utf-8", errors="replace")
     try:
         if getattr(sys, "frozen", False):
@@ -246,12 +248,12 @@ def _spawn(script, args, log_name):
                        "admin_ui": "ui"}.get(base, base)
             subprocess.Popen(
                 [exe, "--service", service] + args,
-                cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
+                cwd=C.SCRIPTS_DIR, env=env, stdout=logf, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
         else:
             subprocess.Popen(
                 [PY_EXE, script] + args,
-                cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
+                cwd=C.SCRIPTS_DIR, env=env, stdout=logf, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
     finally:
         # Popen 已继承句柄；父进程立即关闭自己的引用

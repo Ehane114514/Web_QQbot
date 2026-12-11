@@ -446,7 +446,7 @@ def step3_full_stack_sandbox_and_mcp(gw_url):
         b64_uri = dummy_daemon._encode_media_uri(str(dummy_img))
         assert b64_uri.startswith("base64://"), b64_uri
         mapped = dummy_daemon._resolve_container_path("/app/data/test_pic.png")
-        assert mapped == str(dummy_img), mapped
+        assert mapped and os.path.samefile(mapped, dummy_img), mapped
         _, _ = ui_req("POST", "/api/app-config", {"protocol_backend": "mock"})
         print("  ✓ VNC + SnowLuma 容器编排生成、容器路径映射与 Base64 媒体通道校验通过")
 

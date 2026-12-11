@@ -70,6 +70,13 @@ python tests/test_e2e.py
 
 [CI 工作流](.github/workflows/ci.yml) 在 Windows 和 Linux 上运行 Python 测试，并在 Linux 上构建镜像、启动沙盒、检查健康状态与管理接口认证。
 
+## 版本说明
+
+### 2026-12-11 Windows 路径修复
+
+- 启动器以当前工作目录为基准解析相对的 `QQBOT_DATA_DIR`，并把绝对路径传给各服务。子进程切换到脚本目录后仍会使用同一份配置和令牌，避免控制台返回 HTTP 401。
+- SnowLuma 的端到端测试按文件身份验证媒体路径映射，避免 Windows 上同一文件的路径大小写不同而误报失败。
+
 ## 致谢与许可证
 
 本项目基于从不咕咕的鸽纸的 [Pigeon2333/zcode-qq-bot](https://github.com/Pigeon2333/zcode-qq-bot) 改造，遵循 [PolyForm Noncommercial 1.0.0](LICENSE)。
