@@ -13,6 +13,8 @@ cd Web_QQbot
 ./start_web.sh docker token     # 查看随机生成的管理员令牌（也可在 .env 预设 QQBOT_UI_TOKEN）
 ```
 
+> Windows 用户可在仓库根目录运行 `start_web.bat docker sandbox`（以及 `snowluma` / `napcat` / `down`）。Linux/macOS 还支持 `./start_web.sh docker logs` 与 `./start_web.sh docker down`；如希望固定登录令牌，可在 `.env` 中设置 `QQBOT_UI_TOKEN`（至少 8 位）。
+
 用最后一条命令显示的管理员令牌登录[本机控制台](http://127.0.0.1:39765)。控制台首次进入会自动展示「快速上手引导」，按引导完成以下 3 步即可试聊：
 1. 打开 **模型管理** 添加 API Key（支持 Google AI Studio 原生、Anthropic Messages 与 OpenAI 兼容网关）并加入模型；
 2. 打开 **设置** 把主人 QQ 设为沙盒测试号（例如 `10001`）；
@@ -47,10 +49,24 @@ cd Web_QQbot
 
 | 使用场景 | 配置方式 |
 | --- | --- |
-| 让 QQ 机器人调用模型 | 在「模型与消耗」添加 Google AI Studio 原生、OpenAI 兼容或 Anthropic Messages 凭据；在模型条目中选择对应 Key。 |
+| 让 QQ 机器人调用模型 | 在「模型管理」添加凭据，支持 13 类供应商（Google AI Studio 原生/OpenAI 兼容、Anthropic Messages、OpenAI、DeepSeek、硅基流动、OpenRouter、智谱、Kimi、xAI Grok、OpenCode、CommandCode 与自定义 OpenAI 兼容），支持主 Key 切换、反代 Base URL 回显、模型降级链（含清空最后一条）、专用识图模型及默认 Thinking 推理强度。 |
 | 让外部客户端调用平台 | 配置 Anthropic 格式的上游、独立网关密钥 `QQBOT_MESSAGES_API_KEY`，并用 `QQBOT_MESSAGES_MODELS` 指定允许的模型。客户端向平台的 `POST /v1/messages` 发送请求，`x-api-key` 使用网关密钥。 |
 
 Messages 网关支持原生 Messages JSON、工具内容块和 SSE 流式回复。开放的端点、支持的请求字段及环境变量见 [Anthropic API 接入说明](docs/integrations.md#anthropic-messages)。
+
+## 项目结构
+
+```text
+Web_QQbot/
+├── web/                       # 独立零构建静态前端（index.html / style.css / app.js）
+├── scripts/                   # 核心服务（qq_admin_ui / qq_bot_agent / qq_daemon / qq_services 等）
+├── runtime/                   # 独立协议容器运行时控制器
+├── market/                    # 内置扩展插件市场包（含 iframe 沙箱页面）
+├── start_web.sh / .bat        # 本机启动与 Docker Compose 一键封装脚本
+├── run_web.py                 # 本机单机沙盒与运维 CLI
+├── container_entrypoint.py    # 容器前台进程监督入口
+└── compose*.yml               # Docker Compose 编排（默认沙盒 / SnowLuma / NapCat / Runtime）
+```
 
 ## 本机运行与开发验证
 
@@ -58,7 +74,7 @@ Messages 网关支持原生 Messages JSON、工具内容块和 SSE 流式回复�
 
 实机验证覆盖 Windows Docker Desktop 上的 SnowLuma 文本私聊：白名单账号发来的 QQ 消息触发 Google AI Studio 模型，机器人发出回复并取得 OneBot 消息 ID。NapCat 登录、真实图片及语音收发仍待单独验证。
 
-CI 使用 Python 3.12 和 Node.js 22。安装 Node.js 后，端到端测试还会检查控制台内嵌 JavaScript 的语法。在仓库根目录执行：
+CI 使用 Python 3.12 和 Node.js 22。安装 Node.js 后，端到端测试还会用 `node --check` 校验独立前端 [web/app.js](web/app.js) 的语法。在仓库根目录执行：
 
 ```sh
 python -m unittest discover -s tests -p "test_*.py" -v
@@ -68,6 +84,13 @@ python tests/test_e2e.py
 [CI 工作流](.github/workflows/ci.yml) 在 Windows 和 Linux 上运行 Python 测试，并在 Linux 上构建镜像、启动沙盒、检查健康状态与管理接口认证。
 
 ## 版本说明
+
+### 2026-12-11 代码精简、UI 重构与部署优化
+
+- **移除非 Web 桌面遗留与重复代码**：清理 `qq_app.py`、`qq_napcat_dl.py`、`qq_napcat_runtime.py`、`qq_update.py`（安全解压 `safe_extract_zip` 迁入 `qq_common.py`），并将 `market/` 中重复复制的 `lark_bridge` / `wx_chat_import` / `qq_chat_import` 引擎改为统一重导出。
+- **核心模块瘦身**：大幅精简 `qq_services.py`（移除 LLOneBot / 桌面 QQNT 注入 / Windows `hosts` 锁版本，统一令牌管理）；移除 `qq_bot_agent.py` 已废弃的 Prompt/Reply v1 双轨分支并路由表化 `AdminHandler`；路由表化 `qq_daemon.py` 的 `CtlHandler`。仓库总代码净减 8,500+ 行，全量 26 项单测与端到端测试均通过。
+- **抽离并现代化 Web UI**：将原本内嵌在 `qq_admin_ui.py` 中的 5,200+ 行前端抽离为独立零构建静态目录 `web/`，重构 4 组分类侧栏、3 步新手引导、聊天气泡沙盒与登录页；「模型管理」补齐全部 13 类供应商、主 Key 切换、反代 URL 回显、Thinking 默认推理配置，并支持删除最后一条模型；完整保留全部插件 iframe 沙箱兼容。
+- **简化部署与启动体验**：打通 `QQBOT_UI_TOKEN` 预设管理员令牌，`start_web.sh` / `start_web.bat` 新增 `docker` 一键子命令封装，容器就绪后自动输出访问与令牌提示。
 
 ### 2026-12-11 Windows 路径修复
 
