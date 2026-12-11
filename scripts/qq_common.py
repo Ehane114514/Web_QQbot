@@ -14,10 +14,7 @@ import os
 import pathlib
 import sys
 import time
-try:
-    import winreg
-except ImportError:
-    winreg = None
+import zipfile
 
 IS_WINDOWS = (os.name == "nt")
 IS_LINUX = sys.platform.startswith("linux")
@@ -376,30 +373,32 @@ def zcode_installed():
         return False
 
 
-def detect_qqnt_dir():
-    """从注册表或 Linux 标准安装位置探测 QQNT 目录。"""
-    if winreg is None:
-        for cand in ("/opt/QQ", "/usr/share/qq"):
-            if os.path.isdir(cand):
-                return cand
-        return ""
-    for root in ("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ",
-                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ"):
-        try:
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root)
+def safe_extract_zip(zip_path, dest_dir):
+    """解压 zip，逐条校验目标路径不越界（防 Zip Slip）。返回解压出的文件数。"""
+    dest = pathlib.Path(dest_dir).resolve()
+    count = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/"):
+                raise RuntimeError("压缩包含越界路径：%s" % name[:80])
+            target = (dest / name).resolve()
             try:
-                uninstall, _ = winreg.QueryValueEx(key, "UninstallString")
-            finally:
-                winreg.CloseKey(key)
-        except OSError:
-            continue
-        qq_dir = os.path.dirname(os.path.abspath(uninstall.strip('"')))
-        if os.path.isfile(os.path.join(qq_dir, "QQ.exe")):
-            return qq_dir
-    return ""
+                target.relative_to(dest)
+            except ValueError:
+                raise RuntimeError("压缩包含越界路径：%s" % name[:80])
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if info.file_size > 200 * 1024 * 1024:
+                raise RuntimeError("压缩包内单文件过大")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(info))
+            count += 1
+    return count
 
 
-_LEGACY_UPDATE_REPO = "Pigeon2333/zcode-qq-bot-release"  # 已归档的旧发布仓库
+_safe_extract = safe_extract_zip
 
 
 def logs_dir():
@@ -423,10 +422,6 @@ def _read_app_config():
         for k in DEFAULT_CONFIG:
             if k in data:
                 cfg[k] = data[k]
-    # 一次性迁移：旧发布仓库已归档，指向它的更新源改回主仓库
-    # （用户手动改成其它 fork/镜像的不受影响）
-    if cfg.get("update_repo") == _LEGACY_UPDATE_REPO:
-        cfg["update_repo"] = DEFAULT_UPDATE_REPO
     return cfg
 
 
@@ -477,39 +472,6 @@ def save_app_config(cfg):
         return load_app_config()
     except OSError:
         raise last if last else OSError("保存 app_config 失败")
-
-
-def qqnt_dir_resolved(cfg=None):
-    """返回机器人实际使用的 QQNT 目录：
-    napcat_mode=runtime（独立运行时）且运行时就绪 → 数据目录 napcat-runtime/；
-    否则配置 qqnt_dir 优先，注册表探测兜底。"""
-    cfg = cfg or load_app_config()
-    if str(cfg.get("napcat_mode") or "") == "runtime":
-        rt = os.path.join(DATA_DIR, "napcat-runtime")
-        if os.path.isfile(os.path.join(rt, "QQ.exe")):
-            return rt
-        # 运行时未就绪时回落到常规目录（启动预检会引导安装）
-    d = str(cfg.get("qqnt_dir") or "").strip()
-    if d and os.path.isfile(os.path.join(d, "QQ.exe")):
-        return d
-    return detect_qqnt_dir()
-
-
-def qq_current_version(qqnt=None):
-    """QQ 当前实际运行版本：versions 布局读 config.json 的 curVersion；
-    老式根目录布局返回 "legacy"。探测失败返回 ""。"""
-    qqnt = qqnt or qqnt_dir_resolved()
-    if not qqnt:
-        return ""
-    vcfg = os.path.join(qqnt, "versions", "config.json")
-    try:
-        with open(vcfg, "r", encoding="utf-8") as f:
-            cur = str(json.loads(f.read()).get("curVersion") or "")
-        return cur or "legacy"
-    except (OSError, ValueError):
-        # 无 versions 目录 = 老式根目录布局（QQ 程序直接在根目录）
-        return "legacy" if os.path.isfile(os.path.join(qqnt, "QQNT.dll")) or \
-            os.path.isdir(os.path.join(qqnt, "resources")) else ""
 
 
 # ---------------- 高峰降耗（econ）：daemon 与 agent 共用的生效判定 ----------------

@@ -96,6 +96,7 @@ class Supervisor:
             "--agent-port", str(ports["agent"]),
         ])
         generation = None
+        announced_ready = False
         try:
             while not self.stop.is_set():
                 command = P.read_json(P.DESIRED_PATH, {"running": True, "generation": "initial"})
@@ -115,12 +116,19 @@ class Supervisor:
                     else:
                         components[name] = {"state": "exited", "exit_code": exit_code}
                         unexpected_exit = True
+                is_ready = (not unexpected_exit and all(item["state"] == "ready" for item in components.values()))
                 P.write_json(P.STATUS_PATH, {
-                    "components": components, "ready": not unexpected_exit and all(
-                        item["state"] == "ready" for item in components.values()),
+                    "components": components, "ready": is_ready,
                     "desired_running": bool(command["running"]), "generation": generation,
                     "backend": S.protocol_backend(cfg), "updated_at": time.time(),
                 })
+                if is_ready and not announced_ready:
+                    announced_ready = True
+                    print(
+                        f"Web QQBot ready on port {ports['ui']} (backend={S.protocol_backend(cfg)}, "
+                        f"data_dir={C.DATA_DIR}). Read admin token from {C.DATA_DIR}/ui_token or set QQBOT_UI_TOKEN.",
+                        flush=True,
+                    )
                 if unexpected_exit:
                     print("One QQBot service exited unexpectedly. Check the instance logs.", file=sys.stderr)
                     return 1

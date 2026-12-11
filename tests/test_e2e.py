@@ -201,36 +201,29 @@ class MockAIGatewayHandler(http.server.BaseHTTPRequestHandler):
 
 
 def step1_syntax_and_js():
-    print("[1/4] 校验全部 Python AST 与 Web 控制台内嵌 JS 语法...")
+    print("[1/4] 校验全部 Python AST 与 Web 控制台 JS 语法...")
     py_files = (
-        [str(ROOT / "run_web.py"), str(ROOT / "install_plugin.py")]
+        [str(ROOT / "run_web.py"), str(ROOT / "install_plugin.py"), str(ROOT / "container_entrypoint.py")]
         + glob.glob(str(SCRIPTS / "*.py"))
+        + glob.glob(str(SCRIPTS / "qq_integrations" / "*.py"))
         + glob.glob(str(SCRIPTS / "plugins" / "*" / "*.py"))
+        + glob.glob(str(ROOT / "runtime" / "*.py"))
     )
     for pf in sorted(py_files):
         src = pathlib.Path(pf).read_text(encoding="utf-8")
         ast.parse(src, filename=pf)
     print("  ✓ %d 个 Python 文件 AST 解析通过" % len(py_files))
 
-    # 提取 qq_admin_ui.py 的 PAGE 里的 <script> 做语法编译检查（若系统装有 node）
     node_bin = shutil.which("node")
     if node_bin:
-        ui_src = (SCRIPTS / "qq_admin_ui.py").read_text(encoding="utf-8")
-        m = re.search(r"<script>([\s\S]*?)</script>", ui_src)
-        assert m, "未找到内嵌 <script>"
-        js_code = m.group(1).replace("__UITOKEN__", "0" * 32)
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
-            tf.write(js_code)
-            tf_path = tf.name
-        try:
-            r = subprocess.run(
-                [node_bin, "-e", f"const fs=require('fs'); new Function(fs.readFileSync({json.dumps(tf_path)},'utf8'));"],
-                capture_output=True, text=True, encoding="utf-8", timeout=10,
-            )
-            assert r.returncode == 0, "前端 JS 语法错误: " + (r.stderr or r.stdout)
-            print("  ✓ Web 控制台内嵌 JavaScript 语法通过 node 编译校验")
-        finally:
-            os.unlink(tf_path)
+        app_js = ROOT / "web" / "app.js"
+        assert app_js.is_file(), "未找到 web/app.js"
+        r = subprocess.run(
+            [node_bin, "--check", str(app_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        assert r.returncode == 0, "前端 JS 语法错误: " + (r.stderr or r.stdout)
+        print("  ✓ Web 控制台 web/app.js 语法通过 node --check 校验")
 
 
 def step2_ai_providers_unit(gw_url):

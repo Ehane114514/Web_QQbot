@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Web QQBot</title>
+  <link rel="icon" type="image/png" href="/app-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+  <script>
+    const PLATFORM_MODE='__PLATFORM_MODE__'==='1';
+    window.QQBOT_UI_TOKEN = "__UITOKEN__";
+    window.QQBOT_PLATFORM_MODE = PLATFORM_MODE;
+    window.__BASE__ = (function () {
+      var b = "__WEBQQ_BASE__";
+      return (b && b.indexOf("__WEBQQ_") !== 0) ? b.replace(/\/+$/, "") : "";
+    })();
+  </script>
+</head>
+<body>
+  <div id="app">
+    <aside id="side">
+      <div class="brand">
+        <span class="brand-mark"><img src="/app-icon.png" alt="" draggable="false" onerror="this.style.display='none'" /></span>
+        <div class="brand-txt">
+          <b>Web QQBot</b>
+          <span class="k" id="headline">控制台</span>
+        </div>
+        <button id="mob-nav-btn" class="icon-btn" type="button" onclick="toggleMobileNav()" aria-label="展开菜单">☰</button>
+      </div>
+
+      <nav id="nav">
+        <div class="nav-grp">
+          <div class="nav-lbl">总览与调试</div>
+          <button data-t="status" class="on">状态总览</button>
+          <button data-t="sandbox">沙盒试聊</button>
+          <button data-t="runlog">运行日志</button>
+        </div>
+        <div class="nav-grp">
+          <div class="nav-lbl">对话与能力</div>
+          <button data-t="models">模型管理</button>
+          <button data-t="persona">人设与风格</button>
+          <button data-t="groups">群消息</button>
+          <button data-t="gadmin">群管理</button>
+          <button data-t="private">私聊消息</button>
+          <button data-t="memory">长期记忆</button>
+          <button data-t="stickers">表情包</button>
+          <button data-t="voice">语音消息</button>
+        </div>
+        <div class="nav-grp">
+          <div class="nav-lbl">扩展与协同</div>
+          <button data-t="plugins">插件市场</button>
+          <button data-t="mcp">MCP 服务</button>
+          <button data-t="zcode">Agent 联动</button>
+          <button data-t="devctrl">设备操控</button>
+        </div>
+        <div class="nav-grp">
+          <div class="nav-lbl">系统与运维</div>
+          <button data-t="platform">实例与容器</button>
+          <button data-t="backend">协议接入</button>
+          <button data-t="settings">设置</button>
+          <button data-t="about">关于</button>
+        </div>
+      </nav>
+
+      <div class="side-foot">
+        <button id="themebtn" type="button" onclick="cycleTheme()" title="切换外观：自动 / 浅色 / 深色">
+          <span id="themeico">◐</span>
+          <span id="themetxt">自动</span>
+        </button>
+      </div>
+    </aside>
+
+    <main id="main">
+      <div class="topbar">
+        <div id="top-pill" class="status-pill"><i class="dot"></i><span id="top-pill-txt">检测状态中…</span></div>
+        <div class="topbar-r">
+          <button class="act ghost mini" type="button" onclick="goTab('sandbox')">沙盒试聊</button>
+          <button class="act ghost mini" type="button" onclick="load()">刷新</button>
+        </div>
+      </div>
+      <div id="view"></div>
+    </main>
+  </div>
+
+  <div id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -346,13 +346,13 @@ def setup_run(install_root, cfg):
                 raise RuntimeError(vr.get("error") or "源码包完整性校验失败")
             _setup_tick("src", 30, "解压源码…")
             try:
-                import qq_update as _qu
+                import qq_common as _qc
             except Exception as e:
-                raise RuntimeError("安全解压模块（qq_update）加载失败：%r" % e)
+                raise RuntimeError("安全解压模块加载失败：%r" % e)
             with zipfile.ZipFile(zpath) as z:
                 names = z.namelist()
                 top = names[0].split("/")[0]
-            _qu._safe_extract(zpath, root)      # 逐成员防 Zip Slip，单文件 200MB 上限
+            _qc.safe_extract_zip(zpath, root)      # 逐成员防 Zip Slip，单文件 200MB 上限
             os.replace(os.path.join(root, top), svc)
             try:
                 os.remove(zpath)

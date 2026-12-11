@@ -9,17 +9,14 @@
 ```sh
 git clone https://github.com/Ehane114514/Web_QQbot.git
 cd Web_QQbot
-docker compose up -d --build --wait
-docker compose exec -T app cat /data/ui_token
+./start_web.sh docker sandbox   # 自动准备 .env 并启动沙盒容器
+./start_web.sh docker token     # 查看随机生成的管理员令牌（也可在 .env 预设 QQBOT_UI_TOKEN）
 ```
 
-用最后一条命令显示的管理员令牌登录[本机控制台](http://127.0.0.1:39765)。默认启动 MockOneBot，无需 QQ 账号。在「设置 → 通用」把主人 QQ 设为一个沙盒测试号（例如 `10001`），再进入「沙盒试聊」，选择私聊模式，用同一发送者号码点击「查状态」。回复会显示消息管道和机器人的运行状态。这条指令无需模型 Key。
-
-要让机器人生成 AI 回复：
-
-1. 打开「设置 → 模型与消耗」，选择供应商，粘贴 API Key 并点击「添加 Key」。Google AI Studio 可直接选择「Google AI Studio（原生）」。使用自定义 OpenAI 兼容网关时，还需填写 Base URL。
-2. 要指定模型，点击已添加 Key 卡片上的「配置模型」。可以一键填入建议模型，也可以手动输入供应商的模型 ID。推理强度可沿用默认值；上下文和最大输出在「高级选项」中。同名模型在不同 Key 之间共享推理设置。
-3. 回到「沙盒试聊」，发一句普通消息检查回复。要配置备用模型和切换顺序，打开「模型管理」。
+用最后一条命令显示的管理员令牌登录[本机控制台](http://127.0.0.1:39765)。控制台首次进入会自动展示「快速上手引导」，按引导完成以下 3 步即可试聊：
+1. 打开 **模型管理** 添加 API Key（支持 Google AI Studio 原生、Anthropic Messages 与 OpenAI 兼容网关）并加入模型；
+2. 打开 **设置** 把主人 QQ 设为沙盒测试号（例如 `10001`）；
+3. 进入 **沙盒试聊**，点击「查状态」或直接发送消息体验。
 
 日常管理也在同一个控制台中完成。在「人设与风格」调整回复口吻，在「群消息」和「私聊消息」设置响应范围，在「实例与容器」查看组件状态、启停机器人或审批任务。
 
@@ -29,8 +26,8 @@ docker compose exec -T app cat /data/ui_token
 
 | 协议端 | 启动命令 | 首次登录 |
 | --- | --- | --- |
-| SnowLuma | `docker compose -f compose.yml -f compose.snowluma.yml up -d --build --wait` | 在 [noVNC](http://127.0.0.1:6081/) 登录 Linux QQ，再打开 [SnowLuma 管理页](http://127.0.0.1:5099/)。VNC 密码可通过 `QQBOT_SNOWLUMA_VNC_PASSWORD` 设置。 |
-| NapCat | `docker compose -f compose.yml -f compose.napcat.yml up -d --build --wait` | 先在 `.env` 设置独立的 `QQBOT_NAPCAT_WEBUI_TOKEN`，再用它进入 [NapCat WebUI](http://127.0.0.1:6099/webui) 扫码。 |
+| SnowLuma | `./start_web.sh docker snowluma` | 在 [noVNC](http://127.0.0.1:6081/) 登录 Linux QQ，再打开 [SnowLuma 管理页](http://127.0.0.1:5099/)。VNC 密码可通过 `QQBOT_SNOWLUMA_VNC_PASSWORD` 设置。 |
+| NapCat | `./start_web.sh docker napcat` | 先在 `.env` 设置独立的 `QQBOT_NAPCAT_WEBUI_TOKEN`，再用它进入 [NapCat WebUI](http://127.0.0.1:6099/webui) 扫码。 |
 
 在协议管理页启用 **OneBot v11 正向 WebSocket 服务端**，监听 `0.0.0.0:3001`，路径为 `/`，Access Token 与 `QQBOT_ONEBOT_TOKEN` 保持一致。平台会通过 Compose 网络连接协议端。回到控制台「状态」，确认 WebSocket 已连接且登录账号正确，再把主人 QQ 改为自己的实际号码，设置私聊白名单，用获准的 QQ 号给机器人发一条消息。
 

@@ -1294,44 +1294,34 @@ def persona_for(chat_type, chat_id, sender_id=None):
     return "", ""
 
 
+def _rc(key, default=None):
+    return load_json_const(REPLY_CONFIG_PATH, {}).get(key, default)
+
+
+def _rc_bool(key, default=True):
+    return bool(_rc(key, default))
+
+
 def chat_interesting_enabled():
-    """闲聊模式的感兴趣判定开关（reply_config.json 由管理 UI 维护）。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return bool(cfg.get("chat_interesting", True))
+    return _rc_bool("chat_interesting", True)
 
 
 def chat_anti_interrupt_enabled():
-    """闲聊模式的防插嘴判定开关（默认开启）。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return bool(cfg.get("chat_anti_interrupt", True))
+    return _rc_bool("chat_anti_interrupt", True)
 
 
 def vision_enabled():
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return bool(cfg.get("vision_enabled", False))
+    return _rc_bool("vision_enabled", False)
 
 
 def vision_mode():
-    """看图模式三档：all=识不识跟着群触发概率走（触发才看图，不掷点）；
-    all_prob=带图消息绕过闲聊概率送达，先按 vision_prob 掷点、掷中才看图；
-    ask=要回的时候才看图——决定接一条带图消息就先把图看了再开口
-    （关键词、闲聊抽样、私聊都不例外；不在后台预先识别所有图，最省资源）；
-    群里没配字的纯图默认不接（判定按语境例外放行）。
-    （all 全识显突兀、ask 全不识变笨——选民证只凭"我们领证啦"文字被当成
-    结婚证，用户要求加中间档：看是真看，说不说另算。2026-12-01 起三档统一
-    「要回的时候先看图」，档位只差在看不看由概率管还是全看；私聊一律看图。）"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    v = str(cfg.get("vision_mode") or "all")
+    v = str(_rc("vision_mode") or "all")
     return v if v in ("all", "all_prob", "ask") else "all"
 
 
 def chat_max_len():
-    """P3·闲聊回复长度上限（字）：闲聊触发（chat_random/burst/peer_talk）
-    的单条回复超过此长度时让模型压缩为一句（消除"小作文感"——复盘 P3）。
-    0=不限制；@/回复机器人等明确对话不受限。默认 80。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
     try:
-        return max(0, min(500, int(cfg.get("chat_max_len", 80))))
+        return max(0, min(500, int(_rc("chat_max_len", 80))))
     except (TypeError, ValueError):
         return 80
 
@@ -1455,53 +1445,36 @@ def vision_prob():
 
 
 def web_search_enabled():
-    """联网搜索开关（reply_config.json，管理 UI 维护；默认关闭）。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return bool(cfg.get("web_search_enabled", False))
+    return _rc_bool("web_search_enabled", False)
 
 
 def abuse_guard_enabled():
-    """防滥用防护总开关（人设防篡改 + 任务滥用拦截；默认开启）。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return bool(cfg.get("abuse_guard_enabled", True))
+    return _rc_bool("abuse_guard_enabled", True)
 
 
 def feature_enabled(key):
-    """主人功能开关（task_bridge/remote_control/draw/daily_review；默认开启）。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return bool(cfg.get(key, True))
+    return _rc_bool(key, True)
 
 
 def econ_on():
-    """高峰降耗此刻是否生效（关思考/跳过链首旗舰；判定在 qq_common.econ_active）。"""
     import qq_common as C
     return C.econ_active(load_json_const(REPLY_CONFIG_PATH, {}))
 
 
 def wait_gate_enabled():
-    """等说完协议开关（reply_config.wait_gate_enabled，默认开启）。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return cfg.get("wait_gate_enabled", True)
+    return _rc("wait_gate_enabled", True)
 
 
 def wait_follow_on():
-    """等到了就接上后续内容开关（reply_config.wait_follow_enabled）。
-    缺键/坏值＝开，只有明确的 False 才算关（daemon 侧同一口径）。"""
-    return load_json_const(REPLY_CONFIG_PATH, {}).get(
-        "wait_follow_enabled", True) is not False
+    return _rc("wait_follow_enabled", True) is not False
 
 
 def lean_ctx_on():
-    """精简上下文总开关（默认开启）。关闭=每次全量系统提示+完整历史记忆。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return cfg.get("lean_ctx_enabled", True)
+    return _rc("lean_ctx_enabled", True)
 
 
 def dyn_ctx_enabled():
-    """动态上下文预算（默认开启）：注入重升档 / 窗口紧降档。
-    仅在精简上下文开启时有意义。"""
-    cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return cfg.get("dyn_ctx_enabled", True)
+    return _rc("dyn_ctx_enabled", True)
 
 
 def token_limit_state():
@@ -3952,37 +3925,17 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
             mem_block += "\n### 关于发言者\n" + "\n".join(c_mem[-n_cmem:])
 
     _qq_legend = []
-    if v2:
-        # v2：长窗口 + 紧凑行（距现在多久 + 说话人 + 内容），QQ 号另给对照表
-        _cap_chat = (msg["chat_type"], msg["chat_id"]) if vision_caption_on() else None
-        hist_block, _qq_legend, _n_cap = _render_history_v2(
-            _h0 if _h0 is not None else [], time.time(), n_hist,
-            budget=hist_budget_v2(), chat=_cap_chat)
-        hist_note = ("（每行开头是这句话距现在多久，后面是谁说的——不同名字是不同的人，"
-                     "相邻两行很可能是不同的人；回复前先分清哪句是谁说的，"
-                     "不要把不同人的话当成一个人说的来回应）"
-                     "（几小时前甚至昨天的旧话题不是「刚刚发生」的，"
-                     "别当成现在正在聊的内容）" + _PEER_NOTES)
-        if _n_cap or msg.get("_vcap"):
-            hist_note += _VCAP_NOTE
-    else:
-        history = daemon.history(msg["chat_type"], msg["chat_id"], limit=n_hist + 2)
-        hist_lines = []
-        for h in history:
-            name = "你" if h.get("is_bot") else str(h.get("sender_name", "?"))
-            # 历史 带 QQ：模型标注 [记忆@QQ] 时需要知道每句话是谁说的
-            # 用户（非 bot）的话少截断——刚说过的事实被截丢会导致"刚说完就忘"
-            cap = (120 if not h.get("is_bot") else c_hist)
-            # "- [时:分] " 行首符 + 每行独立说话人：实测不给格式说明时模型会把相邻
-            # 不同人的话当成同一个人说的（"吃萨莉亚"+"弹幕游戏"被合并回复）；
-            # 时间戳防旧话题被当成"正在聊"（中午说"今晚早点休息"事故）
-            hist_lines.append("- [%s] %s(QQ:%s): %s" % (
-                _hhmm(h.get("ts")), name, h.get("sender_id", "?"), str(h.get("text", ""))[:cap]))
-        hist_block = "\n".join(hist_lines[-n_hist:]) if hist_lines else "（暂无）"
-        hist_note = ("（每行[时:分]后面的名字就是这句话的说话人——不同名字=不同的几个人，"
-                     "相邻两行很可能是不同的人；回复前先分清哪句是谁说的，"
-                     "不要把不同人的话当成一个人说的来回应）" + _HIST_TIME_NOTE
-                     + _PEER_NOTES)
+    _cap_chat = (msg["chat_type"], msg["chat_id"]) if vision_caption_on() else None
+    hist_block, _qq_legend, _n_cap = _render_history_v2(
+        _h0 if _h0 is not None else [], time.time(), n_hist,
+        budget=hist_budget_v2(), chat=_cap_chat)
+    hist_note = ("（每行开头是这句话距现在多久，后面是谁说的——不同名字是不同的人，"
+                 "相邻两行很可能是不同的人；回复前先分清哪句是谁说的，"
+                 "不要把不同人的话当成一个人说的来回应）"
+                 "（几小时前甚至昨天的旧话题不是「刚刚发生」的，"
+                 "别当成现在正在聊的内容）" + _PEER_NOTES)
+    if _n_cap or msg.get("_vcap"):
+        hist_note += _VCAP_NOTE
     # A·同话题冷却（亲密/情绪类话题 60 秒内二次触发 → 附轻提示，不阻止回复）
     _topic_note = _same_topic_note(msg)
     if _topic_note:
@@ -4054,51 +4007,33 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
                          "图片）——直接看图/内容回应。")
         elif _bare_at:
             _now_body = "只@了你、没写正文，前后也没有 TA 刚发的消息——问 TA 想说什么。"
-        elif v2:
+        else:
             _now_body = _now_body_v2(msg)
-        else:
-            _now_body = msg["text"] or "（发了一张图/表情）"
-        if v2:
-            _lg_items = []
-            if str(msg.get("sender_id") or ""):
-                _lg_items.append("%s=%s" % (msg["sender_name"], msg["sender_id"]))
-            _lg_items += [x for x in _qq_legend if x not in _lg_items]
-            _lg = ("\n（说话人QQ：" + "，".join(_lg_items) + "）") if _lg_items else ""
-            _lg += _group_len_hint(_h0)
-            content = ("【当前场景：群聊（%s，群内所有人可见你发的消息）】\n"
-                       "【最近对话】（旧→新）\n%s%s\n%s\n\n【现在】%s%s%s" % (
-                           msg["chat_name"], hist_block, _lg, hist_note, lead,
-                           _now_body, rt_note))
-            # (c) 判定调用瘦身：把「最近 N 条历史＋说明＋【现在】」预先拼好挂在
-            # msg 上，_reply_gate_v2 开着瘦身开关时取用；主调用的 content 不动。
-            # （gate 只对群聊 chat_random 触发；关着开关时不产生这个键）
-            if gate_v2_lean_history_on():
-                msg["_gate_lean_user"] = _gate_lean_user(
-                    hist_block, _lg, hist_note, lead, _now_body, rt_note)
-        else:
-            content = ("【当前场景：群聊（群号 %s，群内所有人可见你发的消息）| 最近对话】\n%s\n%s\n\n【现在】%s%s%s" % (
-                msg["chat_name"], hist_block, hist_note, lead,
-                _now_body, rt_note))
+        _lg_items = []
+        if str(msg.get("sender_id") or ""):
+            _lg_items.append("%s=%s" % (msg["sender_name"], msg["sender_id"]))
+        _lg_items += [x for x in _qq_legend if x not in _lg_items]
+        _lg = ("\n（说话人QQ：" + "，".join(_lg_items) + "）") if _lg_items else ""
+        _lg += _group_len_hint(_h0)
+        content = ("【当前场景：群聊（%s，群内所有人可见你发的消息）】\n"
+                   "【最近对话】（旧→新）\n%s%s\n%s\n\n【现在】%s%s%s" % (
+                       msg["chat_name"], hist_block, _lg, hist_note, lead,
+                       _now_body, rt_note))
+        if gate_v2_lean_history_on():
+            msg["_gate_lean_user"] = _gate_lean_user(
+                hist_block, _lg, hist_note, lead, _now_body, rt_note)
     else:
-        # 私聊：告诉模型它在哪些群（否则它以为"活动范围只有当前聊天"，
-        # 主人让它去群里说话时会拒绝）；群名拉不到时只给群号
         try:
             groups_line = _owner_groups_line(daemon)
         except Exception:
             groups_line = "（群信息暂不可用）"
-        if v2:
-            _lg = ("\n（说话人QQ：%s=%s）" % (msg["sender_name"], msg["sender_id"])
-                   if str(msg.get("sender_id") or "") else "")
-            content = ("【当前场景：私聊（一对一对话，仅对方可见）】\n"
-                       "【最近对话】（旧→新）\n%s%s\n%s\n\n"
-                       "【你在这些群（群名(群号)）：%s】\n\n【现在】%s对你说：%s%s"
-                       % (hist_block, _lg, hist_note, groups_line, msg["sender_name"],
-                          _now_body_v2(msg), rt_note))
-        else:
-            content = ("【当前场景：私聊（一对一对话，仅对方可见）| 最近对话】\n%s\n%s\n\n"
-                       "【你在这些群（群名(群号)）：%s】\n\n【现在】对方(QQ:%s)对你说：%s%s"
-                       % (hist_block, hist_note, groups_line, msg["sender_id"],
-                          msg["text"] or "（发了一张图/表情）", rt_note))
+        _lg = ("\n（说话人QQ：%s=%s）" % (msg["sender_name"], msg["sender_id"])
+               if str(msg.get("sender_id") or "") else "")
+        content = ("【当前场景：私聊（一对一对话，仅对方可见）】\n"
+                   "【最近对话】（旧→新）\n%s%s\n%s\n\n"
+                   "【你在这些群（群名(群号)）：%s】\n\n【现在】%s对你说：%s%s"
+                   % (hist_block, _lg, hist_note, groups_line, msg["sender_name"],
+                      _now_body_v2(msg), rt_note))
 
     guard_on = abuse_guard_enabled()
     head_line = "你是QQ群里的AI机器人。"
@@ -6481,90 +6416,55 @@ def _open_guard(kind, payload):
 
 
 def _list_start_apps(filter_word=""):
-    """扫描已安装桌面应用（Windows 扫 .lnk，Linux 扫 .desktop），按名过滤。"""
+    """扫描已安装桌面应用（Linux .desktop），按名过滤。"""
     fw = str(filter_word or "").strip().lower()
+    if os.name == "nt":
+        return []
     out_list = []
-    if os.name != "nt":
-        desktop_roots = [
-            "/usr/share/applications",
-            "/usr/local/share/applications",
-            os.path.expanduser("~/.local/share/applications"),
-        ]
-        for root in desktop_roots:
-            if not os.path.isdir(root):
-                continue
-            for fn in sorted(os.listdir(root)):
-                if not fn.endswith(".desktop"):
-                    continue
-                fp = os.path.join(root, fn)
-                name = fn[:-8]
-                try:
-                    for ln in pathlib.Path(fp).read_text(encoding="utf-8", errors="replace").splitlines():
-                        if ln.startswith("Name[zh") or (ln.startswith("Name=") and name == fn[:-8]):
-                            name = ln.split("=", 1)[1].strip() or name
-                except OSError:
-                    pass
-                if fw and fw not in name.lower() and fw not in fn.lower():
-                    continue
-                out_list.append((name, fp))
-        out_list.sort()
-        return out_list[:40]
-    roots = [os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"),
-                          r"Microsoft\Windows\Start Menu\Programs"),
-             os.path.join(os.environ.get("AppData", ""),
-                          r"Microsoft\Windows\Start Menu\Programs")]
-    for root in roots:
+    for root in (
+        "/usr/share/applications",
+        "/usr/local/share/applications",
+        os.path.expanduser("~/.local/share/applications"),
+    ):
         if not os.path.isdir(root):
             continue
-        for dirpath, _dirnames, filenames in os.walk(root):
-            for fn in filenames:
-                if not fn.lower().endswith(".lnk"):
-                    continue
-                name = fn[:-4]
-                if fw and fw not in name.lower():
-                    continue
-                out_list.append((name, os.path.join(dirpath, fn)))
+        for fn in sorted(os.listdir(root)):
+            if not fn.endswith(".desktop"):
+                continue
+            fp = os.path.join(root, fn)
+            name = fn[:-8]
+            try:
+                for ln in pathlib.Path(fp).read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.startswith("Name[zh") or (ln.startswith("Name=") and name == fn[:-8]):
+                        name = ln.split("=", 1)[1].strip() or name
+            except OSError:
+                pass
+            if fw and fw not in name.lower() and fw not in fn.lower():
+                continue
+            out_list.append((name, fp))
     out_list.sort()
     return out_list[:40]
 
 
 def _resolve_open_target(target):
-    """打开目标解析：URL / 已存在路径 / 应用快捷方式 / PATH 或注册表。"""
+    """打开目标解析：URL / 已存在路径 / 应用快捷方式 / PATH。"""
     import shutil as _shutil
     t = str(target or "").strip().strip('"')
     if not t:
         return None, "目标为空"
-    low = t.lower()
-    if low.startswith(("http://", "https://")):
+    if t.lower().startswith(("http://", "https://")):
         return "url", t
     if os.path.isfile(t) or os.path.isdir(t):
         return "path", t
     hits = _list_start_apps(os.path.splitext(os.path.basename(t))[0] if ("\\" in t or "/" in t) else t)
     if hits:
         return "lnk", hits[0][1]
-    if os.name != "nt":
-        which_hit = _shutil.which(t)
-        if which_hit:
-            return "path", which_hit
-    else:
-        try:
-            import winreg
-            exe = t if low.endswith(".exe") else t + ".exe"
-            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                try:
-                    key = winreg.OpenKey(
-                        hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\" + exe)
-                    v = winreg.QueryValueEx(key, None)[0]
-                    winreg.CloseKey(key)
-                    if v and os.path.isfile(v):
-                        return "path", v
-                except OSError:
-                    continue
-        except ImportError:
-            pass
+    which_hit = _shutil.which(t)
+    if which_hit:
+        return "path", which_hit
     apps = [n for n, _p in _list_start_apps("")]
-    return None, ("未找到「%s」。可用 apps 动作列出已装应用，或给完整路径/网址。"
-                  "附近的应用：%s" % (t, "、".join(apps[:12])))
+    return None, (f"未找到「{t}」。可用 apps 动作列出已装应用，或给完整路径/网址。"
+                  f"附近的应用：{'、'.join(apps[:12])}")
 
 
 _SYS_PROC_BLOCK = {"csrss.exe", "wininit.exe", "winlogon.exe", "services.exe",
@@ -9712,48 +9612,22 @@ def _process_impl(daemon, msg):
                msg.get("trigger_reason") or "-",
                len(msg.get("image_urls") or []),
                1 if msg.get("_fwd_record") else 0))
-        if reply_v2_on():
-            # v2：看图后走与文字回复同一套策略层——结构化输出规则、判定的
-            # E/Y 附注、长度上限都在 _generate_reply_v2 里，重试也带图
-            # （不能退成纯文字调用，模型没看到图会瞎编）。首次调用失败由它
-            # 写 msg["_vision_state"]（nothing/fail）返回 (None, None)。
-            try:
-                model, reply = _generate_reply_v2(
-                    daemon, msg, messages, gate=_gate_note,
-                    vision=(msg["image_urls"], bool(msg.get("_fwd_record"))))
-            except Exception as e:
-                out("AGENT_VISION_FALLBACK %r" % e)
-                reply = None
-                _vision_fail_note(messages)
-            _vst = msg.pop("_vision_state", None)
-            if _vst == "nothing":
-                # 转发记录里的图全是 GIF 表情：不算失败、不注入更正注——
-                # 后面的文本链照常生成（记录文字本身还在，模型按文字回复）
-                reply = None
-                _vision_nothing = True
-            elif _vst == "fail":
-                out("AGENT_VISION_FALLBACK %s"
-                    % str(msg.pop("_vision_err", None) or "-"))
-                reply = None
-                _vision_fail_note(messages)
-        else:
-            try:
-                model, reply = call_vision(messages, msg["image_urls"], daemon=daemon,
-                                           record=bool(msg.get("_fwd_record")))
-            except _VisionNothing:
-                # 转发记录里的图全是 GIF 表情、已按规则跳过：不算失败、不注入更正
-                # 注——后面的文本链照常生成（记录文字本身还在，模型按文字回复）
-                reply = None
-                _vision_nothing = True
-            except Exception as e:
-                out("AGENT_VISION_FALLBACK %r" % e)
-                reply = None
-                # 降级纯文本链前必须纠正"图已附/图就在下方"类提示（build_messages
-                # 对带图消息/引用并图注入过）：模型实际上看不到图，却被告知图就在
-                # 下方——于是老实回答"没看到图/图挂了"，用户看着明晃晃的图觉得
-                # 机器人瞎（2026-11-17 用户实测截图："继续""重试"连发被回没图）。
-                # 改为如实告知图传输失败 + 引导重发，观感从"装瞎"变"网络问题"。
-                _vision_fail_note(messages)
+        try:
+            model, reply = _generate_reply_v2(
+                daemon, msg, messages, gate=_gate_note,
+                vision=(msg["image_urls"], bool(msg.get("_fwd_record"))))
+        except Exception as e:
+            out("AGENT_VISION_FALLBACK %r" % e)
+            reply = None
+            _vision_fail_note(messages)
+        _vst = msg.pop("_vision_state", None)
+        if _vst == "nothing":
+            reply = None
+            _vision_nothing = True
+        elif _vst == "fail":
+            out("AGENT_VISION_FALLBACK %s" % str(msg.pop("_vision_err", None) or "-"))
+            reply = None
+            _vision_fail_note(messages)
     # A：裸@带图且图看不了 → 表情回应（戳一戳式）。此前落文本链，模型
     # 对着「已并进本条（见下方图片）」的提示说"图我这边没显示出来"——
     # 图挂了就别硬回，表情回应最像真人（用户实测连着两次都这么说）。
@@ -9862,23 +9736,11 @@ def _process_impl(daemon, msg):
             reply = _TOOL_RESUME_FAIL_NOTE    # 异常分支拿不到 actions，用固定话
     if reply is None:
         last_err = None
-        if reply_v2_on():
-            # v2：主调用 + 策略层（结构化输出、直接对话必回）都在里面
-            try:
-                model, reply = _generate_reply_v2(daemon, msg, messages, gate=_gate_note)
-                _reply_ck = getattr(_MH_TLS, "last_ck", None)
-            except Exception as e:
-                last_err = e
-        else:
-            for _ in range(2):
-                try:
-                    model, reply = call_glm_with_fallback(
-                        messages, str(msg.get("text", "")), route="reply")
-                    _reply_ck = getattr(_MH_TLS, "last_ck", None)
-                    break
-                except Exception as e:
-                    last_err = e
-                    time.sleep(2)
+        try:
+            model, reply = _generate_reply_v2(daemon, msg, messages, gate=_gate_note)
+            _reply_ck = getattr(_MH_TLS, "last_ck", None)
+        except Exception as e:
+            last_err = e
     if reply is None:
         RT.count_error()
         out("AGENT_ERROR msg_id=%s llm_failed=%r" % (msg["id"], last_err))
@@ -10389,196 +10251,198 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        return json.loads(self.rfile.read(n).decode("utf-8"))
+
+    def _get_status(self, _q):
+        snap = RT.snapshot()
+        snap["ready"] = any_key_usable()
+        snap["health"] = MH.snapshot()
+        try:
+            snap["vision"] = vision_status()
+        except Exception as _ve:
+            snap["vision"] = {"state": "unknown", "error": repr(_ve)[:80]}
+        return 200, {"ok": True, **snap}
+
+    def _get_devctrl_code(self, q):
+        force = q.get("refresh", ["0"])[0] in ("1", "true", "yes")
+        twofa = cfg_2fa_on()
+        if not _device_ctrl_enabled():
+            return 200, {"ok": True, "code": "", "expires_in": 0, "enabled": False, "twofa": twofa}
+        if not twofa:
+            return 200, {"ok": True, "code": "", "expires_in": 0, "enabled": True, "twofa": False}
+        if force or not _DEVCTRL_CODE["code"] or time.time() > _DEVCTRL_CODE["expires"]:
+            _DEVCTRL_CODE["code"] = C.gen_auth_code()
+            _DEVCTRL_CODE["expires"] = time.time() + 300
+        return 200, {
+            "ok": True,
+            "code": _DEVCTRL_CODE["code"],
+            "expires_in": max(0, int(_DEVCTRL_CODE["expires"] - time.time())),
+            "enabled": True,
+            "twofa": True,
+        }
+
+    def _get_queues(self, _q):
+        try:
+            return 200, {"ok": True, **_queues_snapshot()}
+        except Exception as _qe:
+            return 200, {"ok": False, "error": repr(_qe)[:200]}
+
     def do_GET(self):
-        u = urllib.parse.urlsplit(self.path)
         if not self._authed():
             return self._reply(401, {"ok": False, "error": "unauthorized"})
-        if u.path == "/admin/status":
-            snap = RT.snapshot()
-            snap["ready"] = any_key_usable()
-            # 模型调用健康度（连续失败≥3 次→ok=False）：首页告警卡与看门狗
-            # 「调不到模型」提醒读它；不含任何密钥
-            snap["health"] = MH.snapshot()
-            # 识图能不能用、现在用谁、速写的成绩：管理台「识图状态」用
-            try:
-                snap["vision"] = vision_status()
-            except Exception as _ve:
-                snap["vision"] = {"state": "unknown", "error": repr(_ve)[:80]}
-            return self._reply(200, {"ok": True, **snap})
-        if u.path == "/admin/devctrl-code":
-            # 授权码唯一来源：只有 agent 进程内存里的码才会被 _handle_devctrl 接受。
-            q = urllib.parse.parse_qs(u.query)
-            force = q.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            twofa = cfg_2fa_on()
-            if not _device_ctrl_enabled():
-                return self._reply(200, {"ok": True, "code": "", "expires_in": 0,
-                                         "enabled": False, "twofa": twofa})
-            if not twofa:
-                return self._reply(200, {"ok": True, "code": "", "expires_in": 0,
-                                         "enabled": True, "twofa": False})
-            if force or not _DEVCTRL_CODE["code"] or time.time() > _DEVCTRL_CODE["expires"]:
-                _DEVCTRL_CODE["code"] = C.gen_auth_code()
-                _DEVCTRL_CODE["expires"] = time.time() + 300
-            return self._reply(200, {"ok": True, "code": _DEVCTRL_CODE["code"],
-                                     "expires_in": max(0, int(_DEVCTRL_CODE["expires"] - time.time())),
-                                     "enabled": True, "twofa": True})
-        if u.path == "/admin/queues":
-            # 处理队列只读查询：并发数 / 正在处理数 / 各会话排队与耗时
-            # （会话键和 QQ 号、群号一律打码只留尾 4 位）
-            try:
-                data = _queues_snapshot()
-            except Exception as _qe:
-                return self._reply(200, {"ok": False, "error": repr(_qe)[:200]})
-            return self._reply(200, {"ok": True, **data})
-        return self._reply(404, {"ok": False, "error": "not found"})
+        u = urllib.parse.urlsplit(self.path)
+        routes = {
+            "/admin/status": self._get_status,
+            "/admin/devctrl-code": self._get_devctrl_code,
+            "/admin/queues": self._get_queues,
+        }
+        fn = routes.get(u.path)
+        if not fn:
+            return self._reply(404, {"ok": False, "error": "not found"})
+        code, obj = fn(urllib.parse.parse_qs(u.query))
+        return self._reply(code, obj)
+
+    def _post_plugin_call(self, body):
+        name = str(body.get("name") or "")
+        method = str(body.get("method") or "")
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        if not name or not method:
+            return 400, {"ok": False, "error": "缺少 name/method"}
+        fn = None
+        try:
+            import qq_plugins as _qp
+            host = getattr(_qp, "_ACTIVE_HOST", None)
+            fn = (host.routes.get(name, {}) or {}).get(method) if host else None
+        except Exception:
+            fn = None
+        if fn is None:
+            return 404, {"ok": False, "error": "插件未注册该方法（未安装/未启用/名字错）"}
+        try:
+            res = fn(args)
+            return 200, (res if isinstance(res, dict) else {"ok": True, "data": res})
+        except Exception as e:
+            return 200, {"ok": False, "error": repr(e)[:300]}
+
+    def _post_pause(self, body):
+        want_paused = bool(body.get("paused", False))
+        with RT.lock:
+            RT.paused = want_paused
+        out("AGENT_PAUSE set=%s src=%s" % (RT.paused, str(body.get("src") or "unknown")[:20]))
+        return 200, {"ok": True, "paused": RT.paused}
+
+    def _post_pin_model(self, body):
+        if body.get("clear"):
+            ck = RT.unpin()
+            out("AGENT_PIN_CLEAR %s" % (ck or "-"))
+            return 200, {"ok": True, "pinned": None}
+        model = str(body.get("model") or "").strip()
+        kid = str(body.get("kid") or "main").strip() or "main"
+        if not model:
+            return 400, {"ok": False, "error": "缺少 model"}
+        ck = f"{kid}:{model}"
+        with RT.lock:
+            cks = [Runtime._entry_ck(e) for e in RT.chain]
+        if ck not in cks:
+            return 400, {"ok": False, "error": "该模型不在当前链上（链已变动，请刷新页面）"}
+        RT.pin(ck)
+        out(f"AGENT_PIN_SET {ck}")
+        return 200, {"ok": True, "pinned": ck}
+
+    def _post_bili_run(self, _body):
+        if "bili_scroll" not in PLUGIN_HOST.hooks:
+            return 200, {"ok": False, "error": "B 站刷视频插件未启用（插件页开启后可用）"}
+        fn = PLUGIN_HOST.hooks["bili_scroll"].get("tick")
+        if not callable(fn):
+            return 200, {"ok": False, "error": "插件未注册节拍"}
+        d = _ADMIN_DAEMON.get("d")
+        if d is None:
+            return 200, {"ok": False, "error": "daemon 未就绪，稍后再试"}
+        threading.Thread(target=fn, args=(d,), daemon=True).start()
+        return 200, {"ok": True, "note": "已在后台跑一轮"}
+
+    def _post_chatimport_learn(self, body):
+        import qq_chatimport as _CI
+        source = str(body.get("source") or "qq")
+        session = str(body.get("session") or "").strip()
+        if not session:
+            return 400, {"ok": False, "error": "缺少 session"}
+        lines, meta = _CI.load_sample(source, session)
+        if lines is None:
+            return 200, {"ok": False, "error": meta}
+        who = str(body.get("who") or "").strip()
+        prompt = (
+            "下面是一份%s聊天记录的均匀采样（%s 条采样，时间范围 %s ~ %s，"
+            "说话人：%s）。%s\n\n请消化后输出纯 JSON（不要 markdown 代码块）：\n"
+            "{\"persona\":\"人设卡正文（用第二方/描述式写成一份可直接使用的"
+            "人设卡：称呼与关系、说话风格与口癖、高频话题、性格特点、"
+            "在意的事、梗与典故，600字内，条目用 - 分行）\",\n"
+            " \"persona_name\":\"给这个人设起个简短名字（如：小李·损友风）\",\n"
+            " \"memories\":[\"可写入长期记忆的独立事实，5-8条，每条一句，"
+            "含具体对象/时间/事件\"]}\n\n聊天记录采样：\n%s"
+            % (_CI.SOURCES.get(source, {}).get("label", "聊天"),
+               len(lines), (meta.get("range") or ["?", "?"])[0],
+               (meta.get("range") or ["?", "?"])[1],
+               "、".join((meta.get("senders") or ["?"])[:6]) or "?",
+               ("重点学习「%s」的说话风格，人设卡以 %s 为第一主体。"
+                % (who, who)) if who else "学习整体对话氛围与主要说话人风格。",
+               "\n".join(lines)))
+        try:
+            _m, text = call_glm_with_fallback(
+                [{"role": "system", "content": "只输出符合要求的 JSON，不要代码块标记。"},
+                 {"role": "user", "content": prompt}], "", route="memo")
+            mm = re.search(r"\{.*\}", str(text), re.S)
+            got = json.loads(mm.group(0)) if mm else {}
+            persona = str(got.get("persona") or "").strip()
+            if len(persona) < 50:
+                return 200, {"ok": False, "error": "学习结果太单薄，换更多记录试试"}
+            mems = [str(x).strip()[:200] for x in (got.get("memories") or []) if str(x).strip()][:8]
+            out("AGENT_CHATIMPORT_LEARN %s/%s lines=%d mem=%d" % (source, session, len(lines), len(mems)))
+            return 200, {
+                "ok": True,
+                "persona": persona[:4000],
+                "persona_name": str(got.get("persona_name") or "")[:24],
+                "memories": mems,
+            }
+        except Exception as e:
+            out("AGENT_CHATIMPORT_FAIL %r" % e)
+            return 200, {"ok": False, "error": "学习失败：%r" % e}
+
+    def _post_shutdown(self, _body):
+        out("AGENT_SHUTDOWN requested")
+
+        def _bye():
+            time.sleep(0.3)
+            _kill_workers()
+            os._exit(0)
+
+        threading.Thread(target=_bye, daemon=True).start()
+        return 200, {"ok": True, "bye": True}
 
     def do_POST(self):
         if not self._authed():
             return self._reply(401, {"ok": False, "error": "unauthorized"})
-        if urllib.parse.urlsplit(self.path).path == "/admin/plugin-call":
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except ValueError:
-                return self._reply(400, {"ok": False, "error": "bad json"})
-            name = str(body.get("name") or "")
-            method = str(body.get("method") or "")
-            args = body.get("args") if isinstance(body.get("args"), dict) else {}
-            if not name or not method:
-                return self._reply(400, {"ok": False, "error": "缺少 name/method"})
-            fn = None
-            try:
-                import qq_plugins as _qp
-                host = getattr(_qp, "_ACTIVE_HOST", None)
-                fn = (host.routes.get(name, {}) or {}).get(method) if host else None
-            except Exception:
-                fn = None
-            if fn is None:
-                return self._reply(404, {"ok": False,
-                                         "error": "插件未注册该方法（未安装/未启用/名字错）"})
-            try:
-                res = fn(args)
-                return self._reply(200, res if isinstance(res, dict) else {"ok": True, "data": res})
-            except Exception as e:
-                return self._reply(200, {"ok": False, "error": repr(e)[:300]})
-        if urllib.parse.urlsplit(self.path).path == "/admin/pause":
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except ValueError:
-                return self._reply(400, {"ok": False, "error": "bad json"})
-            want_paused = bool(body.get("paused", False))
-            with RT.lock:
-                RT.paused = want_paused
-            # 来源由调用方自报（ui=状态页按钮 / remote=主人遥控指令），只用来记日志：
-            # 暂停后机器人一言不发，查「谁暂停的」全靠这一行
-            out("AGENT_PAUSE set=%s src=%s" % (RT.paused, str(body.get("src") or "unknown")[:20]))
-            return self._reply(200, {"ok": True, "paused": RT.paused})
-        if urllib.parse.urlsplit(self.path).path == "/admin/pin-model":
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except ValueError:
-                return self._reply(400, {"ok": False, "error": "bad json"})
-            if body.get("clear"):
-                ck = RT.unpin()
-                out("AGENT_PIN_CLEAR %s" % (ck or "-"))
-                return self._reply(200, {"ok": True, "pinned": None})
-            model = str(body.get("model") or "").strip()
-            kid = str(body.get("kid") or "main").strip() or "main"
-            if not model:
-                return self._reply(400, {"ok": False, "error": "缺少 model"})
-            ck = "%s:%s" % (kid, model)
-            with RT.lock:
-                cks = [Runtime._entry_ck(e) for e in RT.chain]
-            if ck not in cks:
-                return self._reply(400, {"ok": False,
-                                         "error": "该模型不在当前链上（链已变动，请刷新页面）"})
-            RT.pin(ck)
-            out("AGENT_PIN_SET %s" % ck)
-            return self._reply(200, {"ok": True, "pinned": ck})
-        if urllib.parse.urlsplit(self.path).path == "/admin/bili-run":
-            if "bili_scroll" not in PLUGIN_HOST.hooks:
-                return self._reply(200, {"ok": False,
-                                         "error": "B 站刷视频插件未启用（插件页开启后可用）"})
-            fn = PLUGIN_HOST.hooks["bili_scroll"].get("tick")
-            if not callable(fn):
-                return self._reply(200, {"ok": False, "error": "插件未注册节拍"})
-            d = _ADMIN_DAEMON.get("d")
-            if d is None:
-                return self._reply(200, {"ok": False, "error": "daemon 未就绪，稍后再试"})
-            threading.Thread(target=fn, args=(d,), daemon=True).start()
-            return self._reply(200, {"ok": True, "note": "已在后台跑一轮"})
-        if urllib.parse.urlsplit(self.path).path == "/admin/chatimport-learn":
-            # 聊天记录学习：读隔离库采样 → LLM 消化 → 人设草稿 + 记忆候选。
-            # 只读原料、只产草稿；采纳与否由用户在插件页确认后另走保存接口。
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                body_l = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except ValueError:
-                body_l = {}
-            import qq_chatimport as _CI
-            source = str(body_l.get("source") or "qq")
-            session = str(body_l.get("session") or "").strip()
-            if not session:
-                return self._reply(400, {"ok": False, "error": "缺少 session"})
-            lines, meta = _CI.load_sample(source, session)
-            if lines is None:
-                return self._reply(200, {"ok": False, "error": meta})
-            who = str(body_l.get("who") or "").strip()  # 要学习其说话风格的人
-            prompt = (
-                "下面是一份%s聊天记录的均匀采样（%s 条采样，时间范围 %s ~ %s，"
-                "说话人：%s）。%s\n\n请消化后输出纯 JSON（不要 markdown 代码块）：\n"
-                "{\"persona\":\"人设卡正文（用第二方/描述式写成一份可直接使用的"
-                "人设卡：称呼与关系、说话风格与口癖、高频话题、性格特点、"
-                "在意的事、梗与典故，600字内，条目用 - 分行）\",\n"
-                " \"persona_name\":\"给这个人设起个简短名字（如：小李·损友风）\",\n"
-                " \"memories\":[\"可写入长期记忆的独立事实，5-8条，每条一句，"
-                "含具体对象/时间/事件\"]}\n\n聊天记录采样：\n%s"
-                % (_CI.SOURCES.get(source, {}).get("label", "聊天"),
-                   len(lines), (meta.get("range") or ["?", "?"])[0],
-                   (meta.get("range") or ["?", "?"])[1],
-                   "、".join((meta.get("senders") or ["?"])[:6]) or "?",
-                   ("重点学习「%s」的说话风格，人设卡以 %s 为第一主体。"
-                    % (who, who)) if who else "学习整体对话氛围与主要说话人风格。",
-                   "\n".join(lines)))
-            try:
-                _m, text = call_glm_with_fallback(
-                    [{"role": "system",
-                      "content": "只输出符合要求的 JSON，不要代码块标记。"},
-                     {"role": "user", "content": prompt}], "", route="memo")
-                mm = re.search(r"\{.*\}", str(text), re.S)
-                got = json.loads(mm.group(0)) if mm else {}
-                persona = str(got.get("persona") or "").strip()
-                if len(persona) < 50:
-                    return self._reply(200, {"ok": False,
-                                             "error": "学习结果太单薄，换更多记录试试"})
-                mems = [str(x).strip()[:200] for x in (got.get("memories") or [])
-                        if str(x).strip()][:8]
-                out("AGENT_CHATIMPORT_LEARN %s/%s lines=%d mem=%d"
-                    % (source, session, len(lines), len(mems)))
-                return self._reply(200, {
-                    "ok": True,
-                    "persona": persona[:4000],
-                    "persona_name": str(got.get("persona_name") or "")[:24],
-                    "memories": mems})
-            except Exception as e:
-                out("AGENT_CHATIMPORT_FAIL %r" % e)
-                return self._reply(200, {"ok": False, "error": "学习失败：%r" % e})
-        if urllib.parse.urlsplit(self.path).path == "/admin/shutdown":
-            self._reply(200, {"ok": True, "bye": True})
-            out("AGENT_SHUTDOWN requested")
-
-            def _bye():
-                time.sleep(0.3)
-                # 先结束仍在跑的沙箱任务，再退出——否则 worker（及其派生的
-                # python 子进程）会被孤儿化，继续写任务目录。
-                _kill_workers()
-                os._exit(0)
-
-            threading.Thread(target=_bye, daemon=True).start()
-            return
-        return self._reply(404, {"ok": False, "error": "not found"})
+        path = urllib.parse.urlsplit(self.path).path
+        routes = {
+            "/admin/plugin-call": self._post_plugin_call,
+            "/admin/pause": self._post_pause,
+            "/admin/pin-model": self._post_pin_model,
+            "/admin/bili-run": self._post_bili_run,
+            "/admin/chatimport-learn": self._post_chatimport_learn,
+            "/admin/shutdown": self._post_shutdown,
+        }
+        fn = routes.get(path)
+        if not fn:
+            return self._reply(404, {"ok": False, "error": "not found"})
+        try:
+            body = self._read_json()
+        except ValueError:
+            return self._reply(400, {"ok": False, "error": "bad json"})
+        code, obj = fn(body)
+        return self._reply(code, obj)
 
 
 class AdminServer(ThreadingHTTPServer):

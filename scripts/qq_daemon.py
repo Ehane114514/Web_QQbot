@@ -3873,299 +3873,233 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             raise ValueError("请求体不是合法 JSON")
 
+    def _get_status(self, _q):
+        st = self.daemon.status()
+        with self.daemon.lock:
+            st["quiet_until"] = self.daemon.quiet_until
+        return 200, {"ok": True, **st}
+
+    def _get_group_admin(self, _q):
+        cfg = self.daemon._group_admin_cfg()
+        return 200, {"ok": True, "chat_enabled": bool(cfg.get("chat_enabled")),
+                     "groups": cfg.get("groups") or {}, "names": self.daemon.group_names()}
+
+    def _get_inbox(self, q):
+        items = self.daemon.inbox_get(
+            only_triggered=q.get("triggered") in ("1", "true"),
+            limit=int(q.get("limit", 50)),
+        )
+        return 200, {"ok": True, "items": items}
+
+    def _get_observe(self, q):
+        try:
+            since = int(q.get("since", 0))
+        except (TypeError, ValueError):
+            since = 0
+        with self.daemon.lock:
+            items = [dict(x) for x in self.daemon._observe if x["seq"] > since]
+            cur_seq = self.daemon._obs_seq
+        return 200, {"ok": True, "seq": cur_seq, "items": items[:400]}
+
     def do_GET(self):
         if not self._check_token():
             return self._reply(401, {"ok": False, "error": "token 校验失败"})
         u = urllib.parse.urlsplit(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        d = self.daemon
+        routes = {
+            "/status": self._get_status,
+            "/group-admin": self._get_group_admin,
+            "/inbox": self._get_inbox,
+            "/recent-chats": lambda _q: (200, {"ok": True, "chats": d.recent_chats()}),
+            "/group-list": lambda qp: (200, {"ok": True, "names": d.group_names(force=qp.get("refresh") in ("1", "true"))}),
+            "/friend-list": lambda qp: (200, {"ok": True, "names": d.friend_names(force=qp.get("refresh") in ("1", "true"))}),
+            "/history": lambda qp: (200, {"ok": True, "items": d.history(qp.get("chat_type", "group"), qp.get("chat_id", ""), limit=int(qp.get("limit", 30)))}),
+            "/observe": self._get_observe,
+        }
+        fn = routes.get(u.path)
+        if not fn:
+            return self._reply(404, {"ok": False, "error": f"unknown path {u.path}"})
         try:
-            if u.path == "/status":
-                st = self.daemon.status()
-                with self.daemon.lock:
-                    st["quiet_until"] = self.daemon.quiet_until
-                return self._reply(200, {"ok": True, **st})
-            if u.path == "/group-admin":
-                # 群管配置（UI 加载）：groups 配置体 + 白名单群名映射
-                cfg = self.daemon._group_admin_cfg()
-                return self._reply(200, {
-                    "ok": True,
-                    "chat_enabled": bool(cfg.get("chat_enabled")),
-                    "groups": cfg.get("groups") or {},
-                    "names": self.daemon.group_names()})
-            if u.path == "/inbox":
-                items = self.daemon.inbox_get(
-                    only_triggered=q.get("triggered") in ("1", "true"),
-                    limit=int(q.get("limit", 50)))
-                return self._reply(200, {"ok": True, "items": items})
-            if u.path == "/recent-chats":
-                return self._reply(200, {"ok": True,
-                                         "chats": self.daemon.recent_chats()})
-            if u.path == "/group-list":
-                return self._reply(200, {"ok": True,
-                                         "names": self.daemon.group_names(
-                                             force=q.get("refresh") in ("1", "true"))})
-            if u.path == "/friend-list":
-                return self._reply(200, {"ok": True,
-                                         "names": self.daemon.friend_names(
-                                             force=q.get("refresh") in ("1", "true"))})
-            if u.path == "/history":
-                recs = self.daemon.history(
-                    q.get("chat_type", "group"), q.get("chat_id", ""),
-                    limit=int(q.get("limit", 30)))
-                return self._reply(200, {"ok": True, "items": recs})
-            if u.path == "/observe":
-                # 观察队列增量拉取（插件旁观学习用）：since 之后的消息按 seq 返回
-                try:
-                    since = int(q.get("since", 0))
-                except (TypeError, ValueError):
-                    since = 0
-                with self.daemon.lock:
-                    items = [dict(x) for x in self.daemon._observe if x["seq"] > since]
-                    cur_seq = self.daemon._obs_seq
-                return self._reply(200, {"ok": True, "seq": cur_seq,
-                                         "items": items[:400]})
-            return self._reply(404, {"ok": False, "error": "unknown path %s" % u.path})
+            code, obj = fn(q)
+            return self._reply(code, obj)
         except Exception as e:
             return self._reply(400, {"ok": False, "error": repr(e)})
+
+    def _post_gadmin_chat(self, body):
+        cfg_all = self.daemon._group_admin_cfg()
+        cfg_all["chat_enabled"] = bool(body.get("enabled"))
+        self.daemon._group_admin_save(cfg_all)
+        out('AGENT_LOG {"msg": "gadmin_chat", "enabled": %s}' % ("true" if cfg_all["chat_enabled"] else "false"))
+        return 200, {"ok": True, "enabled": cfg_all["chat_enabled"]}
+
+    def _post_group_files(self, body):
+        if not isinstance(body, dict) or not body.get("group_id"):
+            return 400, {"ok": False, "error": "需要 group_id（folder_id、file_count 可选）"}
+        return 200, self.daemon.group_files(body.get("group_id"), body.get("folder_id") or "", body.get("file_count"))
+
+    def _post_group_file_url(self, body):
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "请求体必须是 JSON 对象"}
+        missing = [k for k in ("group_id", "file_id") if not body.get(k)]
+        if missing:
+            return 400, {"ok": False, "error": f"缺少必填项：{'、'.join(missing)}"}
+        return 200, self.daemon.group_file_url(body.get("group_id"), body.get("file_id"))
+
+    def _post_group_admin_save(self, body):
+        groups = body.get("groups")
+        if not isinstance(groups, dict):
+            return 400, {"ok": False, "error": "groups 结构非法"}
+        old_all = self.daemon._group_admin_cfg()
+        if not isinstance(old_all, dict):
+            old_all = {}
+        clean = {}
+        for gid, cfg in groups.items():
+            if not str(gid).isdigit() or not isinstance(cfg, dict):
+                continue
+            old_state = (((old_all.get("groups") or {}).get(str(gid)) or {}).get("_state")) or {}
+            sched = cfg.get("sched_ban") or {}
+            clean[str(gid)] = {
+                "sched_ban": {
+                    "on": bool(sched.get("on")),
+                    "mute_hhmm": str(sched.get("mute_hhmm") or "23:00")[:5],
+                    "unmute_hhmm": str(sched.get("unmute_hhmm") or "08:00")[:5],
+                },
+                "kw_recall_on": bool(cfg.get("kw_recall_on")),
+                "kw_recall": [str(w).strip() for w in (cfg.get("kw_recall") or []) if str(w).strip()][:50],
+                "kw_mute_on": bool(cfg.get("kw_mute_on")),
+                "kw_mute_words": [str(w).strip() for w in (cfg.get("kw_mute_words") or []) if str(w).strip()][:50],
+                "kw_mute_min": max(1, min(43200, int(cfg.get("kw_mute_min") or 10))),
+                "_state": old_state,
+            }
+        new_all = {**old_all, "groups": clean}
+        self.daemon._group_admin_save(new_all)
+        return 200, {"ok": True, "count": len(clean), "chat_enabled": bool(new_all.get("chat_enabled"))}
+
+    def _call_onebot_action(self, action, params):
+        try:
+            return self.daemon._call_action(action, params, timeout=15), None
+        except Exception as e:
+            return None, repr(e)[:200]
+
+    def _post_notice_send(self, body):
+        gid = str(body.get("group_id") or "")
+        content = str(body.get("content") or "").strip()
+        if not gid.isdigit() or not content:
+            return 400, {"ok": False, "error": "group_id/content 非法"}
+        _, err = self._call_onebot_action("_send_group_notice", {"group_id": int(gid), "content": content[:2000]})
+        return 200, ({"ok": False, "error": err} if err else {"ok": True})
+
+    def _post_notice_get(self, body):
+        gid = str(body.get("group_id") or "")
+        if not gid.isdigit():
+            return 400, {"ok": False, "error": "group_id 非法"}
+        data, err = self._call_onebot_action("_get_group_notice", {"group_id": int(gid)})
+        if err:
+            return 200, {"ok": False, "error": err}
+        notices = []
+        for n in (data if isinstance(data, list) else [])[:20]:
+            msg = (n or {}).get("message") or {}
+            notices.append({
+                "title": "",
+                "text": str(msg.get("text") or "").replace("&#10;", "\n")[:600],
+                "ts": (n or {}).get("publish_time") or 0,
+                "sender": str((n or {}).get("sender_id") or ""),
+                "n_img": len(msg.get("images") or []),
+            })
+        return 200, {"ok": True, "notices": notices}
+
+    def _post_whole_ban(self, body):
+        gid = str(body.get("group_id") or "")
+        if not gid.isdigit():
+            return 400, {"ok": False, "error": "group_id 非法"}
+        _, err = self._call_onebot_action("set_group_whole_ban", {"group_id": int(gid), "enable": bool(body.get("on"))})
+        return 200, ({"ok": False, "error": err} if err else {"ok": True})
+
+    def _post_member_ban(self, body):
+        gid = str(body.get("group_id") or "")
+        uid = str(body.get("user_id") or "")
+        try:
+            minutes = max(0, min(43200, int(body.get("minutes") or 0)))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "minutes 非法"}
+        if not gid.isdigit() or not uid.isdigit():
+            return 400, {"ok": False, "error": "group_id/user_id 非法"}
+        _, err = self._call_onebot_action(
+            "set_group_ban", {"group_id": int(gid), "user_id": int(uid), "duration": minutes * 60})
+        return 200, ({"ok": False, "error": err} if err else {"ok": True})
+
+    def _post_quiet(self, body):
+        try:
+            minutes = max(0.0, min(float(body.get("minutes", 0)), 720.0))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "minutes 非法"}
+        with self.daemon.lock:
+            self.daemon.quiet_until = (time.time() + minutes * 60) if minutes > 0 else 0.0
+            until = self.daemon.quiet_until
+        out(f'AGENT_LOG {{"msg": "quiet", "until": {until}}}')
+        return 200, {"ok": True, "quiet_until": until}
+
+    def _post_typing(self, body):
+        uid = str(body.get("user_id") or "").strip()
+        if not uid.isdigit() or len(uid) < 5:
+            return 400, {"ok": False, "error": "user_id 非法"}
+        ok, detail = self.daemon.set_typing(uid, bool(body.get("on", True)))
+        return 200, {"ok": ok, "detail": detail}
+
+    def _post_wait_follow(self, body):
+        ct = str(body.get("chat_type") or "")
+        cid = str(body.get("chat_id") or "")
+        sid = str(body.get("sender_id") or "")
+        if ct != "group" or not cid or not sid:
+            return 400, {"ok": False, "error": "wait-follow 需要 group 会话与非空 chat_id/sender_id"}
+        return 200, self.daemon.wait_follow_handle(ct, cid, sid, body.get("anchor"))
 
     def do_POST(self):
         if not self._check_token():
             return self._reply(401, {"ok": False, "error": "token 校验失败"})
         u = urllib.parse.urlsplit(self.path)
+        if u.path == "/shutdown":
+            self._reply(200, {"ok": True, "bye": True})
+            threading.Thread(target=self._delayed_stop, daemon=True).start()
+            return
         try:
             body = self._body()
             d = self.daemon
-            if u.path == "/ack":
-                return self._reply(200, {"ok": True, **d.inbox_ack(body.get("ids", []))})
-            if u.path == "/record-file":
-                # 语音转文件（插件能力）：{message_id} → {ok, path=mp3 本地路径}
-                return self._reply(200, d.get_voice_file(str(body.get("message_id") or "")))
-            if u.path == "/msg-reaction":
-                # 表情回应（agent [回应:id] 标记与插件用）：{message_id, emoji_id, on}
-                ok, detail = d.set_msg_reaction(
-                    str(body.get("message_id") or ""),
-                    str(body.get("emoji_id") or ""),
-                    bool(body.get("on", True)))
-                return self._reply(200, {"ok": ok, "detail": detail})
-            if u.path == "/image-file":
-                # QQ 图本地化（视觉调用 base64 直传的数据源）：{url} → {ok, path}
-                return self._reply(200, d.get_image_file(str(body.get("url") or "")))
-            # ---------------- 群管模块（UI 转发；机器人需为目标群管理员） ----------------
-            if u.path == "/gadmin-chat":
-                # 自然语言群管总开关（UI）：{enabled: bool}（默认关；边界=仅主人）
-                cfg_all = d._group_admin_cfg()
-                cfg_all["chat_enabled"] = bool(body.get("enabled"))
-                d._group_admin_save(cfg_all)
-                out("AGENT_LOG {\"msg\": \"gadmin_chat\", \"enabled\": %s}"
-                    % ("true" if cfg_all["chat_enabled"] else "false"))
-                return self._reply(200, {"ok": True,
-                                         "enabled": cfg_all["chat_enabled"]})
-            if u.path == "/gadmin-exec":
-                # 自然语言群管执行（agent [GADMIN] 标记；调用方已校验主人）
-                # {op, group_id, who(名字或QQ), minutes, count, content, on}
-                return self._reply(200, d.gadmin_exec(body))
-            # ---------------- 群文件只读接口（agent 转发） ----------------
-            if u.path == "/group-files":
-                # 群文件列表：{group_id, folder_id?, file_count?}
-                # （folder_id 空 = 根目录；file_count 一次最多列多少个）
-                if not isinstance(body, dict) or not body.get("group_id"):
-                    return self._reply(400, {"ok": False,
-                                             "error": "需要 group_id（folder_id、file_count 可选）"})
-                return self._reply(200, d.group_files(body.get("group_id"),
-                                                      body.get("folder_id") or "",
-                                                      body.get("file_count")))
-            if u.path == "/group-file-url":
-                # 群文件下载链接：{group_id, file_id}（动作不收 busid，多传忽略）
-                if not isinstance(body, dict):
-                    return self._reply(400, {"ok": False,
-                                             "error": "请求体必须是 JSON 对象"})
-                missing = [k for k in ("group_id", "file_id")
-                           if not body.get(k)]
-                if missing:
-                    return self._reply(400, {"ok": False,
-                                             "error": "缺少必填项：%s" % "、".join(missing)})
-                return self._reply(200, d.group_file_url(body.get("group_id"),
-                                                         body.get("file_id")))
-            # ---------------- 群管模块（UI 转发；机器人需为目标群管理员） ----------------
-            if u.path == "/group-admin/save":
-                # {groups: {gid: cfg}} 整表保存（UI 编辑态直写，_state 保留）
-                groups = body.get("groups")
-                if not isinstance(groups, dict):
-                    return self._reply(400, {"ok": False, "error": "groups 结构非法"})
-                clean = {}
-                # 在现有整份配置上改 groups：对话群管开关（chat_enabled）住在
-                # 同一个文件的根键，此前整表只写 groups，在群管页点一次保存
-                # 就把对话群管静默关掉了
-                old_all = d._group_admin_cfg()
-                if not isinstance(old_all, dict):
-                    old_all = {}
-                for gid, cfg in groups.items():
-                    if not str(gid).isdigit() or not isinstance(cfg, dict):
-                        continue
-                    old_state = (((old_all.get("groups") or {})
-                                  .get(str(gid)) or {}).get("_state")) or {}
-                    sched = cfg.get("sched_ban") or {}
-                    clean[str(gid)] = {
-                        "sched_ban": {
-                            "on": bool(sched.get("on")),
-                            "mute_hhmm": str(sched.get("mute_hhmm") or "23:00")[:5],
-                            "unmute_hhmm": str(sched.get("unmute_hhmm") or "08:00")[:5],
-                        },
-                        "kw_recall_on": bool(cfg.get("kw_recall_on")),
-                        "kw_recall": [str(w).strip() for w in (cfg.get("kw_recall") or [])
-                                      if str(w).strip()][:50],
-                        "kw_mute_on": bool(cfg.get("kw_mute_on")),
-                        "kw_mute_words": [str(w).strip() for w in (cfg.get("kw_mute_words") or [])
-                                          if str(w).strip()][:50],
-                        "kw_mute_min": max(1, min(43200, int(cfg.get("kw_mute_min") or 10))),
-                        "_state": old_state,
-                    }
-                new_all = dict(old_all)
-                new_all["groups"] = clean
-                d._group_admin_save(new_all)
-                return self._reply(200, {"ok": True, "count": len(clean),
-                                         "chat_enabled": bool(new_all.get("chat_enabled"))})
-            if u.path == "/notice-send":
-                gid = str(body.get("group_id") or "")
-                content = str(body.get("content") or "").strip()
-                if not gid.isdigit() or not content:
-                    return self._reply(400, {"ok": False, "error": "group_id/content 非法"})
-                try:
-                    d._call_action("_send_group_notice",
-                                   {"group_id": int(gid), "content": content[:2000]},
-                                   timeout=15)
-                    return self._reply(200, {"ok": True})
-                except Exception as e:
-                    return self._reply(200, {"ok": False, "error": repr(e)[:200]})
-            if u.path == "/notice-get":
-                gid = str(body.get("group_id") or "")
-                if not gid.isdigit():
-                    return self._reply(400, {"ok": False, "error": "group_id 非法"})
-                try:
-                    data = d._call_action("_get_group_notice",
-                                          {"group_id": int(gid)}, timeout=15)
-                    notices = []
-                    for n in (data if isinstance(data, list) else [])[:20]:
-                        # NapCat 公告结构（实测）：正文在 message.text（无独立
-                        # 标题字段），publish_time/sender_id 平铺，可带附图
-                        msg = (n or {}).get("message") or {}
-                        notices.append({
-                            "title": "",
-                            "text": str(msg.get("text") or "").replace(
-                                "&#10;", "\n")[:600],
-                            "ts": (n or {}).get("publish_time") or 0,
-                            "sender": str((n or {}).get("sender_id") or ""),
-                            "n_img": len(msg.get("images") or [])})
-                    return self._reply(200, {"ok": True, "notices": notices})
-                except Exception as e:
-                    return self._reply(200, {"ok": False, "error": repr(e)[:200]})
-            if u.path == "/whole-ban":
-                gid = str(body.get("group_id") or "")
-                if not gid.isdigit():
-                    return self._reply(400, {"ok": False, "error": "group_id 非法"})
-                try:
-                    d._call_action("set_group_whole_ban",
-                                   {"group_id": int(gid),
-                                    "enable": bool(body.get("on"))}, timeout=15)
-                    return self._reply(200, {"ok": True})
-                except Exception as e:
-                    return self._reply(200, {"ok": False, "error": repr(e)[:200]})
-            if u.path == "/member-ban":
-                gid = str(body.get("group_id") or "")
-                uid = str(body.get("user_id") or "")
-                try:
-                    minutes = max(0, min(43200, int(body.get("minutes") or 0)))
-                except (TypeError, ValueError):
-                    return self._reply(400, {"ok": False, "error": "minutes 非法"})
-                if not gid.isdigit() or not uid.isdigit():
-                    return self._reply(400, {"ok": False, "error": "group_id/user_id 非法"})
-                try:
-                    d._call_action("set_group_ban",
-                                   {"group_id": int(gid), "user_id": int(uid),
-                                    "duration": minutes * 60}, timeout=15)
-                    return self._reply(200, {"ok": True})
-                except Exception as e:
-                    return self._reply(200, {"ok": False, "error": repr(e)[:200]})
-            if u.path == "/quiet":
-                # 安静模式：{minutes: 0} 取消；正数=持续 N 分钟（@/回复仍响应）
-                try:
-                    minutes = max(0.0, min(float(body.get("minutes", 0)), 720.0))
-                except (TypeError, ValueError):
-                    return self._reply(400, {"ok": False, "error": "minutes 非法"})
-                with d.lock:
-                    if minutes > 0:
-                        d.quiet_until = time.time() + minutes * 60
-                    else:
-                        d.quiet_until = 0.0
-                    until = d.quiet_until
-                out("AGENT_LOG {\"msg\": \"quiet\", \"until\": %s}" % until)
-                return self._reply(200, {"ok": True, "quiet_until": until})
-            if u.path == "/qq-status":
-                kind = str(body.get("kind") or "").strip()
-                ok, detail = d.set_qq_status(kind)
-                return self._reply(200, {"ok": ok, "kind": kind, "detail": detail})
-            if u.path == "/typing":
-                # 「对方正在输入…」指示器（仅私聊；event_type 1=输入中 0=取消）
-                uid = str(body.get("user_id") or "").strip()
-                if not uid.isdigit() or len(uid) < 5:
-                    return self._reply(400, {"ok": False, "error": "user_id 非法"})
-                ok, detail = d.set_typing(uid, bool(body.get("on", True)))
-                return self._reply(200, {"ok": ok, "detail": detail})
-            if u.path == "/botloop":
-                # agent 判定回执：确认 AI → 冷却+落盘 bot；否认 → 落盘 human；
-                # precheck=True → 发问前预判跳过（弱证据，只清 1 小时不落盘）；
-                # quiet=True → 悄悄降温（静默 quiet_min 分钟，不落盘）；
-                # asked=True → 试探已发出，给 probe 相补记时间戳；
-                # probation=True → verify 判"像真人"，cleared 1 小时缓期落盘
-                return self._reply(200, d.botloop_report(
-                    body.get("chat_type") or "group",
-                    str(body.get("chat_id") or ""),
-                    str(body.get("sender_id") or ""),
-                    bool(body.get("confirmed")),
-                    body.get("cooldown_min"),
-                    bool(body.get("precheck")),
-                    bool(body.get("quiet")),
-                    body.get("quiet_min"),
-                    bool(body.get("asked")),
-                    bool(body.get("probation"))))
-            if u.path == "/send":
-                res = d.send_texts(body["chat_type"], body["chat_id"], body["texts"],
-                                   reply_message_id=body.get("reply_message_id"))
-                return self._reply(200, {"ok": True, **res})
-            if u.path == "/send-image":
-                res = d.send_image(body["chat_type"], body["chat_id"],
-                                   body["file"], body.get("caption"),
-                                   wait=bool(body.get("wait")),
-                                   allow_any=bool(body.get("allow_any")))
-                return self._reply(200, {"ok": True, **res})
-            if u.path == "/send-record":
-                res = d.send_record(body["chat_type"], body["chat_id"],
-                                    body["file"], body.get("text") or "")
-                return self._reply(200, {"ok": True, **res})
-            if u.path == "/send-file":
-                res = d.send_file(body["chat_type"], body["chat_id"],
-                                  body["file"],
-                                  allow_any=bool(body.get("allow_any")))
-                return self._reply(200, {"ok": True, **res})
-            if u.path == "/test/inject":
-                d._dispatch_ws_event(body["event"])
-                return self._reply(200, {"ok": True, "injected": True})
-            if u.path == "/wait-follow":
-                # 等到了就接上后续内容（2026-12-03）：agent 判「对方话没说完」
-                # 时登记原话——回头找 TA 已发的后续合成一条入箱，没找到才布防
-                ct = str(body.get("chat_type") or "")
-                cid = str(body.get("chat_id") or "")
-                sid = str(body.get("sender_id") or "")
-                if ct != "group" or not cid or not sid:
-                    return self._reply(400, {"ok": False, "error":
-                        "wait-follow 需要 group 会话与非空 chat_id/sender_id"})
-                return self._reply(200, d.wait_follow_handle(
-                    ct, cid, sid, body.get("anchor")))
-            if u.path == "/shutdown":
-                self._reply(200, {"ok": True, "bye": True})
-                threading.Thread(target=self._delayed_stop, daemon=True).start()
-                return
-            return self._reply(404, {"ok": False, "error": "unknown path %s" % u.path})
+            routes = {
+                "/ack": lambda b: (200, {"ok": True, **d.inbox_ack(b.get("ids", []))}),
+                "/record-file": lambda b: (200, d.get_voice_file(str(b.get("message_id") or ""))),
+                "/msg-reaction": lambda b: (lambda ok, detail: (200, {"ok": ok, "detail": detail}))(*d.set_msg_reaction(
+                    str(b.get("message_id") or ""), str(b.get("emoji_id") or ""), bool(b.get("on", True)))),
+                "/image-file": lambda b: (200, d.get_image_file(str(b.get("url") or ""))),
+                "/gadmin-chat": self._post_gadmin_chat,
+                "/gadmin-exec": lambda b: (200, d.gadmin_exec(b)),
+                "/group-files": self._post_group_files,
+                "/group-file-url": self._post_group_file_url,
+                "/group-admin/save": self._post_group_admin_save,
+                "/notice-send": self._post_notice_send,
+                "/notice-get": self._post_notice_get,
+                "/whole-ban": self._post_whole_ban,
+                "/member-ban": self._post_member_ban,
+                "/quiet": self._post_quiet,
+                "/qq-status": lambda b: (lambda ok, detail: (200, {"ok": ok, "kind": str(b.get("kind") or "").strip(), "detail": detail}))(*d.set_qq_status(str(b.get("kind") or "").strip())),
+                "/typing": self._post_typing,
+                "/botloop": lambda b: (200, d.botloop_report(
+                    b.get("chat_type") or "group", str(b.get("chat_id") or ""), str(b.get("sender_id") or ""),
+                    bool(b.get("confirmed")), b.get("cooldown_min"), bool(b.get("precheck")),
+                    bool(b.get("quiet")), b.get("quiet_min"), bool(b.get("asked")), bool(b.get("probation")))),
+                "/send": lambda b: (200, {"ok": True, **d.send_texts(b["chat_type"], b["chat_id"], b["texts"], reply_message_id=b.get("reply_message_id"))}),
+                "/send-image": lambda b: (200, {"ok": True, **d.send_image(b["chat_type"], b["chat_id"], b["file"], b.get("caption"), wait=bool(b.get("wait")), allow_any=bool(b.get("allow_any")))}),
+                "/send-record": lambda b: (200, {"ok": True, **d.send_record(b["chat_type"], b["chat_id"], b["file"], b.get("text") or "")}),
+                "/send-file": lambda b: (200, {"ok": True, **d.send_file(b["chat_type"], b["chat_id"], b["file"], allow_any=bool(b.get("allow_any")))}),
+                "/test/inject": lambda b: (d._dispatch_ws_event(b["event"]), {"ok": True, "injected": True})[1] if False else (lambda: (d._dispatch_ws_event(b["event"]), (200, {"ok": True, "injected": True}))[1])(),
+                "/wait-follow": self._post_wait_follow,
+            }
+            fn = routes.get(u.path)
+            if not fn:
+                return self._reply(404, {"ok": False, "error": f"unknown path {u.path}"})
+            code, obj = fn(body)
+            return self._reply(code, obj)
         except Exception as e:
             return self._reply(400, {"ok": False, "error": repr(e)})
 

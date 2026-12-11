@@ -125,19 +125,36 @@ def _set_cookie(handler, token, max_age):
 
 
 LOGIN_PAGE = """<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Web QQBot</title>
-<style>body{font:1rem system-ui;background:#f4f6fa;color:#172334;margin:0}main{max-width:24rem;margin:12vh auto;padding:2rem;background:white;border-radius:.75rem}label{display:block;margin-bottom:.5rem}input{width:95%;padding:.6rem;margin-bottom:.75rem}button{padding:.5rem 1rem}p{line-height:1.5}</style>
-<main><h1>Web QQBot</h1><form id="login"><label for="token">管理员令牌</label>
-<input id="token" type="password" autocomplete="current-password" required maxlength="256">
-<button>登录</button><p id="error" role="alert"></p></form>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Web QQBot · 登录</title>
+<style>
+:root{--bg:#f5f7fb;--card:#fff;--line:#e2e8f0;--ink:#0f172a;--dim:#64748b;--accent:#2563eb;--err:#dc2626}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#161f33;--line:#27344f;--ink:#f1f5f9;--dim:#94a3b8;--accent:#3b82f6;--err:#ef4444}}
+*{box-sizing:border-box}
+body{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;background:var(--bg);color:var(--ink);margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
+main{width:100%;max-width:400px;padding:28px;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.12)}
+h1{margin:0 0 6px;font-size:20px}
+.sub{color:var(--dim);font-size:13px;margin:0 0 18px}
+label{display:block;font-weight:600;margin-bottom:6px}
+input{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;margin-bottom:12px}
+button{width:100%;padding:10px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+.hint{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+code{font-family:ui-monospace,monospace;background:var(--bg);padding:2px 5px;border-radius:4px}
+#error{color:var(--err);min-height:18px;margin:8px 0 0;font-size:13px}
+</style></head><body><main>
+<h1>Web QQBot 控制台</h1>
+<p class="sub">请输入管理员令牌解锁控制台会话</p>
+<form id="login"><label for="token">管理员令牌</label>
+<input id="token" type="password" autocomplete="current-password" placeholder="粘贴 ui_token 或 QQBOT_UI_TOKEN" required maxlength="256">
+<button type="submit">登录控制台</button><p id="error" role="alert"></p></form>
+<div class="hint">Docker 部署可通过 <code>docker compose exec -T app cat /data/ui_token</code> 查看令牌，或在 <code>.env</code> 中预设 <code>QQBOT_UI_TOKEN</code>。</div>
 <script>document.querySelector('#login').addEventListener('submit',async e=>{
-e.preventDefault();const error=document.querySelector('#error');
+e.preventDefault();const error=document.querySelector('#error');error.textContent='';
 try{const r=await fetch('/api/v1/platform/session',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify({token:document.querySelector('#token').value})});
 if(r.ok){location.replace('/');return}error.textContent=r.status===429?'尝试次数过多，请稍后重试。':'管理员令牌无效。'}
 catch(e){error.textContent='无法连接服务器。'}
-});</script></main></html>
+});</script></main></body></html>
 """.encode("utf-8")
 
 

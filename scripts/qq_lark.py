@@ -23,6 +23,10 @@ _DAEMON = None            # on_tick 注入，供飞书→QQ 方向发消息
 _WS_THREAD = {"started": False}
 
 
+def _ws_started():
+    return bool(getattr(C, "_LARK_WS_STARTED", False))
+
+
 def cfg():
     try:
         d = json.loads(CFG_PATH.read_text(encoding="utf-8"))
@@ -174,7 +178,7 @@ def start_ws_bridge(daemon):
         return
     if not any(b.get("to_qq") for b in (c.get("bridges") or [])):
         return
-    if not sdk_available() or _WS_THREAD["started"]:
+    if not sdk_available() or _ws_started():
         return
 
     def _run():
@@ -210,8 +214,10 @@ def start_ws_bridge(daemon):
             client = lark.ws.Client(c.get("app_id"), c.get("app_secret"),
                                     event_handler=P2ImMessageReceiveV1(handler))
             client.start()
-        except Exception as e:
+        except Exception:
             _WS_THREAD["started"] = False
+            C._LARK_WS_STARTED = False
 
     _WS_THREAD["started"] = True
+    C._LARK_WS_STARTED = True
     threading.Thread(target=_run, daemon=True).start()
