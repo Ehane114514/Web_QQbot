@@ -4,6 +4,7 @@ services:
       QQBOT_PROTOCOL_BACKEND: external_ws
       QQBOT_ONEBOT_WS_URL: ws://snowluma:3001
       QQBOT_ONEBOT_TOKEN: ${QQBOT_ONEBOT_TOKEN:?Set the OneBot token}
+      QQBOT_SNOWLUMA_STATUS_HOST: snowluma
   snowluma:
     image: ${QQBOT_SNOWLUMA_IMAGE:-motricseven7/snowluma:latest}
     restart: unless-stopped

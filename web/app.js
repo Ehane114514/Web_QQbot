@@ -209,14 +209,26 @@ function cycleTheme() {
 }
 
 /* ---- 顶部状态胶囊 ---- */
-function updateTopPill(dm, ag, backend) {
+function snowlumaStatusLabel(protocol) {
+  return ({
+    waiting_qq_login: "等待 QQ 登录",
+    connecting: "正在连接 SnowLuma",
+    authentication_error: "OneBot 鉴权失败",
+    protocol_error: "OneBot 握手失败",
+    protocol_unavailable: "SnowLuma 的 OneBot 暂不可用",
+    snowluma_unreachable: "无法连接 SnowLuma",
+  })[protocol?.state] || "";
+}
+
+function updateTopPill(dm, ag, backend, protocol) {
   const pill = $("#top-pill");
   const txt = $("#top-pill-txt");
   if (!pill || !txt) return;
   const ob = (dm && dm.onebot) || {};
-  pill.className = "status-pill " + (ag && ag.online && dm && dm.online ? (ob.connected ? "ok" : "warn") : "err");
+  const online = protocol ? protocol.state === "online" : ob.connected;
+  pill.className = "status-pill " + (ag && ag.online && dm && dm.online ? (online ? "ok" : "warn") : "err");
   if (!dm?.online && !ag?.online) txt.textContent = "机器人未启动";
-  else if (!ob.connected) txt.textContent = `核心在线 · 等待协议连接 (${backend || "-"})`;
+  else if (!online) txt.textContent = `核心在线 · ${snowlumaStatusLabel(protocol) || "等待协议连接"} (${backend || "-"})`;
   else txt.textContent = `已连线 · ${ob.nickname || ob.self_id || "QQ"} (${backend || "-"})`;
 }
 
@@ -238,15 +250,20 @@ async function vStatus() {
   if (TAB !== "status") return;
   const dmOn = !!dm.ok;
   const agOn = !!ag.ok;
-  const ob = dm.onebot || { connected: !!dm.ws_connected, nickname: dm.nickname, self_id: dm.self_id };
-  const backend = bk.current || "-";
-  updateTopPill({ online: dmOn, onebot: ob }, { online: agOn }, backend);
+  const ob = dm.onebot || {
+    connected: !!dm.ws_connected,
+    nickname: dm.login?.nickname || dm.nickname,
+    self_id: dm.login?.user_id || dm.self_id,
+  };
+  const protocol = dm.protocol;
+  const backend = protocol?.backend || bk.current || "-";
+  updateTopPill({ online: dmOn, onebot: ob }, { online: agOn }, backend, protocol);
 
   const cfg = appCfg.config || appCfg || {};
   const keys = keysRes.keys || [];
   const hasKey = keys.length > 0 || !!ag.ready;
   const hasOwner = !!(cfg.owner_qq && String(cfg.owner_qq).trim());
-  const isOnline = dmOn && agOn;
+  const isOnline = dmOn && agOn && (!protocol || protocol.state === "online");
 
   let html = head("查看机器人核心、协议连接与快速上手进度");
 
@@ -294,11 +311,14 @@ async function vStatus() {
     <div class="card">
       <div class="k">消息管道 (Daemon)</div>
       <div style="margin:6px 0"><span class="badge ${dmOn ? "ok" : "err"}">${dmOn ? "在线" : "离线"}</span></div>
-      <div class="k">OneBot：${ob.connected ? `已连接 (${esc(ob.nickname || ob.self_id || "")})` : "未连接"}</div>
+      ${dm.error_code === "port_conflict" ? `<div class="k">${esc(dm.error)}</div>` : ""}
+      <div class="k">OneBot：${snowlumaStatusLabel(protocol) || (ob.connected ? `已连接 (${esc(ob.nickname || ob.self_id || "")})` : "未连接")}</div>
+      ${protocol?.state === "waiting_qq_login" ? '<div class="k">请在 noVNC 扫码。已登录时，请检查 SnowLuma 的 OneBot 服务是否启用。</div>' : ""}
     </div>
     <div class="card">
       <div class="k">自治大脑 (Agent)</div>
       <div style="margin:6px 0"><span class="badge ${agOn ? (ag.paused ? "warn" : "ok") : "err"}">${agOn ? (ag.paused ? "已暂停" : "运行中") : "离线"}</span></div>
+      ${ag.error_code === "port_conflict" ? `<div class="k">${esc(ag.error)}</div>` : ""}
       <div class="k">当前模型：${esc(ag.active_model || "-")}</div>
     </div>
     <div class="card">
@@ -339,7 +359,7 @@ async function vSandbox() {
         <input id="sbx-uid" value="${esc(owner)}" placeholder="发送者 QQ" style="width:130px" />
         <input id="sbx-gid" value="999001" placeholder="群号 (群聊有效)" style="width:130px" />
         <label class="k"><input type="checkbox" id="sbx-at" checked /> @机器人</label>
-        <button class="act ghost mini" onclick="sbxQuick('查状态')">查状态</button>
+        <button class="act ghost mini" onclick="sbxQuick('状态')">查状态</button>
         <button class="act ghost mini" onclick="sbxQuick('你好呀，自我介绍一下')">打招呼</button>
         <button class="act ghost mini" style="margin-left:auto" onclick="sbxRefresh()">刷新记录</button>
       </div>
@@ -955,9 +975,10 @@ async function vPlatform() {
     api("/api/v1/platform/tasks"),
   ]);
   if (TAB !== "platform") return;
+  const protocolLabel = snowlumaStatusLabel(instance.protocol);
   const serviceStatus = instance.desired_running === false
     ? (instance.ok ? "机器人已停止，管理台运行中" : "正在停止机器人")
-    : (instance.ok ? "机器人服务就绪" : "等待机器人服务就绪");
+    : (instance.ok ? (protocolLabel ? `核心服务就绪 · ${protocolLabel}` : "机器人服务就绪") : "等待机器人服务就绪");
   $("#headline").textContent = serviceStatus;
 
   const rows = Object.entries(instance.components || {}).map(([name, info]) =>

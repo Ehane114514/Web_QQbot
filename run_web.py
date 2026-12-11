@@ -34,21 +34,31 @@ def _console_url(cfg):
 
 
 def print_status(cfg):
-    ui_on = S.port_open(cfg["ui_port"])
-    dm_on = S.port_open(cfg["daemon_port"])
-    ag_on = S.port_open(cfg["agent_admin_port"])
     pb = S.protocol_backend(cfg)
-    ws_port = S.protocol_ws_port(cfg)
-    ws_on = S.port_open(ws_port)
+    components = {"ui": "Web 控制台", "daemon": "消息守护进程", "agent": "自治大脑"}
+    if pb == "mock":
+        components["mock"] = "OneBot 沙盒"
+    errors = S.startup_port_errors(cfg, components)
+    conflicts = {kind for kind, _ in errors}
     print("=== AGY QQ Bot 服务状态 ===")
     print("  数据目录     : %s" % C.DATA_DIR)
-    print("  协议后端     : %s (%s)" % (pb, S.protocol_ws_url(cfg)))
-    print("  Web 控制台   : %s (:%d)" % ("运行中" if ui_on else "未运行", cfg["ui_port"]))
-    print("  消息守护进程 : %s (:%d)" % ("运行中" if dm_on else "未运行", cfg["daemon_port"]))
-    print("  自治大脑     : %s (:%d)" % ("运行中" if ag_on else "未运行", cfg["agent_admin_port"]))
-    print("  OneBot 端口  : %s (:%d)" % ("在线" if ws_on else "未监听", ws_port))
-    if ui_on:
+    ws_url = S.protocol_ws_url(cfg)
+    print("  协议后端     : %s (%s)" % (pb, ws_url))
+    active = {}
+    for kind, label in components.items():
+        active[kind] = kind not in conflicts and bool(S.service_pid(kind, cfg))
+        messages = [message for component, message in errors if component == kind]
+        state = "；".join(messages) if messages else ("运行中" if active[kind] else "未运行")
+        ports = " / ".join(f":{port}" for port in S.service_ports(kind, cfg))
+        print(f"  {label} : {state} ({ports})")
+    if pb != "mock":
+        ws_port = S.protocol_ws_port(cfg)
+        host = urllib.parse.urlsplit(ws_url).hostname or "127.0.0.1"
+        reachable = S.tcp_reachable(host, ws_port)
+        print("  OneBot 端口  : %s (%s:%d)" % ("可连接" if reachable else "暂不可连接", host, ws_port))
+    if active["ui"]:
         print("\n  Web 控制台地址:\n  %s" % _console_url(cfg))
+    return int(bool(errors))
 
 
 def main():
@@ -74,30 +84,46 @@ def main():
     S.ensure_ws_token()
     cfg = C.load_app_config()
 
-    if args.port and 1024 <= args.port <= 65535:
-        cfg["ui_port"] = int(args.port)
-        cfg = C.save_app_config(cfg)
+    override_port = 1024 <= args.port <= 65535
+    if override_port:
+        cfg["ui_port"] = args.port
 
     if args.status:
-        print_status(cfg)
-        return 0
+        return print_status(cfg)
 
     if args.stop:
         notes = S.power_off(cfg, include_napcat=True, include_ui=True)
         for n in notes:
             print("[%s] %s" % (n.get("component"), n.get("message")))
-        return 0
+        return int(any("停止失败" in n.get("message", "") or "停止异常" in n.get("message", "") for n in notes))
 
     if args.sandbox:
         cfg["protocol_backend"] = "mock"
+
+    components = ("ui",)
+    if args.start_bot or args.sandbox:
+        components += S.worker_components(cfg)
+    errors = S.startup_port_errors(cfg, components)
+    if errors:
+        for component, error in errors:
+            print(f"[{component}] {error}", file=sys.stderr)
+        return 1
+
+    if override_port or args.sandbox:
         cfg = C.save_app_config(cfg)
 
     ui_msg = S.ensure_ui(cfg)
     print("[ui] %s" % ui_msg)
+    if "启动失败" in ui_msg:
+        return 1
 
     if args.start_bot or args.sandbox:
+        failed = False
         for step in S.power_on(cfg):
             print("[%s] %s" % (step.get("component"), step.get("message")))
+            failed |= step.get("ok") is False
+        if failed:
+            return 1
 
     url = _console_url(cfg)
     print("\n============================================================")
@@ -132,8 +158,11 @@ def main():
         signal.signal(signal.SIGTERM, _sig)
     while not stop_ev:
         time.sleep(1.5)
-        if not S.port_open(cfg["ui_port"]):
-            S.ensure_ui(cfg)
+        if not S.service_pid("ui", cfg):
+            ui_msg = S.ensure_ui(cfg)
+            print("[ui] %s" % ui_msg)
+            if "启动失败" in ui_msg:
+                return 1
     print("\n正在退出前台保活（后台服务如需全停可执行 python3 run_web.py --stop）。")
     return 0
 

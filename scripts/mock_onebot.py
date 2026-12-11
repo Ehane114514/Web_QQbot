@@ -16,6 +16,7 @@
 import argparse
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -24,6 +25,8 @@ import struct
 import sys
 import threading
 import time
+
+import qq_services as S
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -44,22 +47,20 @@ class MockOneBot:
 
     # ---------- WS 服务端 ----------
 
-    def ws_serve(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", self.ws_port))
-        srv.listen(2)
+    def ws_serve(self, srv):
         log("WS listening on 127.0.0.1:%d" % self.ws_port)
-        while not self.stop.is_set():
-            try:
-                srv.settimeout(1.0)
-                conn, addr = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            threading.Thread(target=self._handle_ws_client, args=(conn,), daemon=True).start()
-        srv.close()
+        try:
+            srv.settimeout(1.0)
+            while not self.stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._handle_ws_client, args=(conn,), daemon=True).start()
+        finally:
+            self.stop.set()
 
     def _handle_ws_client(self, conn):
         try:
@@ -203,7 +204,7 @@ class MockOneBot:
 
     # ---------- HTTP 控制 API ----------
 
-    def api_serve(self):
+    def serve(self):
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -221,6 +222,9 @@ class MockOneBot:
                 self.wfile.write(body)
 
             def do_GET(self):
+                probe = S.service_probe(self.path, "mock", outer.ws_port)
+                if probe is not None and not outer.stop.is_set():
+                    return self._reply(200, probe)
                 if self.path == "/sent":
                     with outer.client_lock:
                         actions = list(outer.sent_actions)
@@ -243,14 +247,35 @@ class MockOneBot:
                     with outer.client_lock:
                         outer.sent_actions.clear()
                     return self._reply(200, {"ok": True})
+                if self.path == "/shutdown":
+                    token = S.read_token_file("token")
+                    supplied = self.headers.get("X-QQBot-Token", "")
+                    if not token or not hmac.compare_digest(token.encode(), supplied.encode()):
+                        return self._reply(401, {"ok": False})
+                    self._reply(200, {"ok": True})
+                    outer.stop.set()
+                    return
                 return self._reply(404, {"ok": False})
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.api_port), Handler)
-        log("API listening on 127.0.0.1:%d" % self.api_port)
-        while not self.stop.is_set():
-            srv.timeout = 1.0
-            srv.handle_request()
-        srv.server_close()
+        class ApiServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = False
+
+            def server_bind(self):
+                S.set_listener_options(self.socket)
+                super().server_bind()
+
+        # Bind both ports before starting the HTTP API or advertising readiness.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ws:
+            S.set_listener_options(ws)
+            ws.bind(("127.0.0.1", self.ws_port))
+            ws.listen(2)
+            with ApiServer(("127.0.0.1", self.api_port), Handler) as api:
+                ws_thread = threading.Thread(target=self.ws_serve, args=(ws,), daemon=True)
+                ws_thread.start()
+                log("API listening on 127.0.0.1:%d" % self.api_port)
+                api.timeout = 1.0
+                while not self.stop.is_set():
+                    api.handle_request()
 
 
 _MSG_SEQ = [1000]
@@ -288,8 +313,7 @@ def main():
     ap.add_argument("--api-port", type=int, default=18000)
     args = ap.parse_args()
     mock = MockOneBot(args.ws_port, args.api_port)
-    threading.Thread(target=mock.ws_serve, daemon=True).start()
-    mock.api_serve()
+    mock.serve()
 
 
 if __name__ == "__main__":

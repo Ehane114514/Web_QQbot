@@ -80,30 +80,48 @@ class Supervisor:
             "--port", str(cfg["daemon_port"]), "--admin-port", str(cfg["agent_admin_port"]),
         ])
 
+    def report_port_errors(self, errors, cfg, command):
+        P.write_json(P.STATUS_PATH, {
+            "components": {name: {"state": "error", "error": error} for name, error in errors},
+            "ready": False, "desired_running": bool(command["running"]),
+            "generation": command["generation"],
+            "backend": S.protocol_backend(cfg), "updated_at": time.time(),
+        })
+        for name, error in errors:
+            print(f"[{name}] {error}", file=sys.stderr)
+
     def run(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: self.stop.set())
         C.DATA_ROOT.mkdir(parents=True, exist_ok=True)
         S.ensure_ui_token()
+        S.ensure_ctl_token()
         cfg = C.load_app_config()
-        ports = {name: int(cfg[key]) for name, key in (
-            ("ui", "ui_port"), ("daemon", "daemon_port"),
-            ("agent", "agent_admin_port"), ("mock", "mock_api_port"),
-        )}
+        desired_default = {"running": True, "generation": "initial"}
+        command = P.read_json(P.DESIRED_PATH, desired_default)
+        bind = os.environ.get("QQBOT_UI_BIND", "127.0.0.1")
+        components = ("ui",) + (S.worker_components(cfg) if command["running"] else ())
+        errors = S.startup_port_errors(cfg, components, allow_running=False, ui_bind=bind)
+        if errors:
+            self.report_port_errors(errors, cfg, command)
+            return 1
         self.start("ui", "qq_admin_ui.py", [
-            "--bind", os.environ.get("QQBOT_UI_BIND", "127.0.0.1"),
-            "--port", str(ports["ui"]), "--daemon-port", str(ports["daemon"]),
-            "--agent-port", str(ports["agent"]),
+            "--bind", bind, "--port", str(cfg["ui_port"]),
+            "--daemon-port", str(cfg["daemon_port"]), "--agent-port", str(cfg["agent_admin_port"]),
         ])
         generation = None
         announced_ready = False
         try:
             while not self.stop.is_set():
-                command = P.read_json(P.DESIRED_PATH, {"running": True, "generation": "initial"})
+                command = P.read_json(P.DESIRED_PATH, desired_default)
                 if command["generation"] != generation:
                     self.stop_children(("agent", "daemon", "mock"))
                     cfg = C.load_app_config()
                     if command["running"] and not self.stop.is_set():
+                        errors = S.startup_port_errors(cfg, S.worker_components(cfg), allow_running=False)
+                        if errors:
+                            self.report_port_errors(errors, cfg, command)
+                            return 1
                         self.start_workers(cfg)
                     generation = command["generation"]
 
@@ -112,9 +130,14 @@ class Supervisor:
                 for name, proc in self.children.items():
                     exit_code = proc.poll()
                     if exit_code is None:
-                        components[name] = {"state": "ready" if S.port_open(ports[name]) else "starting"}
+                        owned = S.service_pid(name, cfg) == proc.pid
+                        components[name] = {"state": "ready" if owned else "starting"}
                     else:
-                        components[name] = {"state": "exited", "exit_code": exit_code}
+                        errors = S.startup_port_errors(cfg, (name,), allow_running=False, ui_bind=bind)
+                        log = "Docker 容器日志" if name == "ui" else f"logs/{name}.log"
+                        error = errors[0][1] if errors else f"{name} 进程退出（退出码 {exit_code}，见 {log}）"
+                        components[name] = {"state": "exited", "exit_code": exit_code, "error": error}
+                        print(f"[{name}] {error}", file=sys.stderr)
                         unexpected_exit = True
                 is_ready = (not unexpected_exit and all(item["state"] == "ready" for item in components.values()))
                 P.write_json(P.STATUS_PATH, {
@@ -125,12 +148,11 @@ class Supervisor:
                 if is_ready and not announced_ready:
                     announced_ready = True
                     print(
-                        f"Web QQBot ready on port {ports['ui']} (backend={S.protocol_backend(cfg)}, "
+                        f"Web QQBot ready on port {cfg['ui_port']} (backend={S.protocol_backend(cfg)}, "
                         f"data_dir={C.DATA_DIR}). Read admin token from {C.DATA_DIR}/ui_token or set QQBOT_UI_TOKEN.",
                         flush=True,
                     )
                 if unexpected_exit:
-                    print("One QQBot service exited unexpectedly. Check the instance logs.", file=sys.stderr)
                     return 1
                 self.stop.wait(0.5)
             return 0

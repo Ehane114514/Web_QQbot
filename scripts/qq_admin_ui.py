@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import qq_common as C
 import qq_evolved
 import qq_memory
+from qq_protocol_status import snowluma_protocol_status
 import qq_services as S
 if C.PLATFORM_MODE:
     import qq_platform as platform
@@ -344,7 +345,7 @@ def _wd_model_health(cfg):
     只告警：不进 _wd_recover、不动 strikes——调不到模型是网络或密钥的问题，
     重启机器人没用，重启 NapCat 还可能再触发风控。
     agent 不可达（状态未知）时本轮不判定。"""
-    r = proxy_get("127.0.0.1", _agent_port(), "/admin/status",
+    r = proxy_get("agent", _agent_port(), "/admin/status",
                   read_const(TOKEN_PATH), timeout=4)
     if not r.get("ok"):
         return
@@ -395,7 +396,7 @@ def _wd_check_once():
         return True, "all-stopped"
     healthy, detail, scope = True, "", "components"
     if daemon_up:
-        r = proxy_get("127.0.0.1", _daemon_port(), "/status",
+        r = proxy_get("daemon", _daemon_port(), "/status",
                       read_const(TOKEN_PATH), timeout=4)
         if not r.get("ok"):
             healthy, detail = False, "daemon /status 异常"
@@ -1090,37 +1091,35 @@ def stickers_sync_pools(src_pool, dst_pool):
     return copied, skipped, missing
 
 
-def proxy_get(host, port, path, token="", timeout=2.5):
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["X-QQBot-Token"] = token
-    conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
-    try:
-        conn.request("GET", path, headers=headers)
-        resp = conn.getresponse()
-        return json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        return {"ok": False, "error": repr(e)}
-    finally:
-        conn.close()
+def proxy_get(kind, port, path, token="", timeout=2.5):
+    return _proxy_component(kind, port, "GET", path, None, token, timeout)
 
 
-def proxy_post(host, port, path, body, token="", timeout=30):
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["X-QQBot-Token"] = token
-    conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+def proxy_post(kind, port, path, body, token="", timeout=30):
+    return _proxy_component(kind, port, "POST", path, body, token, timeout)
+
+
+def _proxy_component(kind, port, method, path, body, token, timeout):
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=min(timeout, 0.5))
     try:
-        conn.request("POST", path, body=json.dumps(body).encode("utf-8"),
-                     headers=headers)
-        resp = conn.getresponse()
-        return json.loads(resp.read().decode("utf-8"))
-    except ConnectionRefusedError:
-        # 机器人服务没起来（用户截图反馈：原始报错看不懂）——给人话
-        return {"ok": False,
-                "error": "机器人服务未启动：请到「状态」页点「启动机器人」后再试"}
-    except Exception as e:
-        return {"ok": False, "error": repr(e)}
+        # Verify ownership on the same connection that will carry the control token.
+        if not S.identify_service(conn, kind) or conn.sock is None:
+            if S.port_open(port):
+                return {"ok": False, "error_code": "port_conflict",
+                        "error": f"端口 {port} 已被其他进程占用"}
+            return {"ok": False,
+                    "error": "机器人服务未启动：请到「状态」页点「启动机器人」后再试"}
+        conn.sock.settimeout(timeout)
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["X-QQBot-Token"] = token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode("utf-8")
+        conn.request(method, path, body=body, headers=headers)
+        return json.loads(conn.getresponse().read())
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        return {"ok": False, "error": str(error)}
     finally:
         conn.close()
 
@@ -1275,6 +1274,9 @@ class UiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
+        probe = S.service_probe(u.path, "ui")
+        if probe is not None:
+            return self._reply(200, probe)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         if u.path.startswith("/api/v1/tasks") or u.path == "/v1/messages":
             from qq_integrations.http import handle
@@ -1304,22 +1306,25 @@ class UiHandler(BaseHTTPRequestHandler):
         if not self._authed(u, q):
             return self._reply(401, {"ok": False, "error": "unauthorized"})
         if C.PLATFORM_MODE and u.path == "/api/v1/platform/instance":
-            return self._reply(200, platform.status())
+            daemon = proxy_get("daemon", _daemon_port(), "/status", read_const(TOKEN_PATH))
+            protocol = snowluma_protocol_status(C.load_app_config(), daemon)
+            return self._reply(200, {**platform.status(), "protocol": protocol})
         if C.PLATFORM_MODE and u.path == "/api/v1/platform/runtime":
             return self._reply(200, platform.runtime_status())
         if C.PLATFORM_MODE and u.path == "/api/v1/platform/tasks":
             from qq_integrations.tasks import Queue
             return self._reply(200, {"ok": True, "tasks": Queue().list()})
         if u.path == "/api/daemon-status":
-            return self._reply(200, proxy_get("127.0.0.1", _daemon_port(), "/status",
-                                              read_const(TOKEN_PATH)))
+            daemon = proxy_get("daemon", _daemon_port(), "/status", read_const(TOKEN_PATH))
+            protocol = snowluma_protocol_status(C.load_app_config(), daemon)
+            return self._reply(200, {**daemon, "protocol": protocol})
         if u.path == "/api/agent-status":
-            r = proxy_get("127.0.0.1", _agent_port(), "/admin/status",
+            r = proxy_get("agent", _agent_port(), "/admin/status",
                           read_const(TOKEN_PATH))
-            return self._reply(200, r if r.get("ok") else {"ok": False})
+            return self._reply(200, r)
         if u.path == "/api/agent-queues":
             # 处理队列（agent 的 /admin/queues 只读透传；会话号已由 agent 打码）
-            r = proxy_get("127.0.0.1", _agent_port(), "/admin/queues",
+            r = proxy_get("agent", _agent_port(), "/admin/queues",
                           read_const(TOKEN_PATH))
             return self._reply(200, r if r.get("ok") else
                                {"ok": False, "workers": 0, "busy": 0,
@@ -1449,7 +1454,7 @@ class UiHandler(BaseHTTPRequestHandler):
             # 老版本 daemon 没有 wl_groups/wl_allow_all 字段时不影响本接口。
             wl_state, wl_error = "", ""
             wl_groups, wl_allow_all = None, None
-            st = proxy_get("127.0.0.1", _daemon_port(), "/status",
+            st = proxy_get("daemon", _daemon_port(), "/status",
                            read_const(TOKEN_PATH))
             if st.get("ok"):
                 wl_state = str(st.get("wl_state") or "")
@@ -2094,23 +2099,23 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "cap": cap, "hours": hours,
                                      "hold": bool(enabled and cap > 0 and used >= cap)})
         if u.path == "/api/group-names":
-            r = proxy_get("127.0.0.1", _daemon_port(),
+            r = proxy_get("daemon", _daemon_port(),
                           "/group-list" + ("?refresh=1" if q.get("refresh") else ""),
                           read_const(TOKEN_PATH), timeout=15)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/friend-names":
-            r = proxy_get("127.0.0.1", _daemon_port(),
+            r = proxy_get("daemon", _daemon_port(),
                           "/friend-list" + ("?refresh=1" if q.get("refresh") else ""),
                           read_const(TOKEN_PATH), timeout=15)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/gadmin":
             # 群管模块：配置加载（daemon /group-admin 转发）
-            r = proxy_get("127.0.0.1", _daemon_port(), "/group-admin",
+            r = proxy_get("daemon", _daemon_port(), "/group-admin",
                           read_const(TOKEN_PATH), timeout=15)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/gadmin-chat":
             # 自然语言群管开关状态
-            r = proxy_get("127.0.0.1", _daemon_port(), "/group-admin",
+            r = proxy_get("daemon", _daemon_port(), "/group-admin",
                           read_const(TOKEN_PATH), timeout=15)
             on = bool(isinstance(r, dict) and r.get("chat_enabled"))
             return self._reply(200, {"ok": True, "enabled": on})
@@ -2120,7 +2125,7 @@ class UiHandler(BaseHTTPRequestHandler):
         if u.path == "/api/sandbox/history":
             ct = "group" if q.get("chat_type") == "group" else "private"
             cid = str(q.get("chat_id") or "").strip() or "10001"
-            r = proxy_get("127.0.0.1", _daemon_port(),
+            r = proxy_get("daemon", _daemon_port(),
                           "/history?chat_type=%s&chat_id=%s&limit=40" % (
                               urllib.parse.quote(ct), urllib.parse.quote(cid)),
                           read_const(TOKEN_PATH))
@@ -2202,7 +2207,7 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "defaults": _A._DEFAULT_FLOW})
         if u.path == "/api/devctrl-code":
             # 码的唯一有效来源在 agent 进程：UI 只做代理，绝不本地生成。
-            r = proxy_get("127.0.0.1", _agent_port(), "/admin/devctrl-code",
+            r = proxy_get("agent", _agent_port(), "/admin/devctrl-code",
                           read_const(TOKEN_PATH))
             if not r.get("ok"):
                 return self._reply(200, {"ok": False, "code": "", "expires_in": 0,
@@ -2340,7 +2345,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 ev["group_id"] = int(cid)
             else:
                 ev["user_id"] = int(uid)
-            r = proxy_post("127.0.0.1", _daemon_port(), "/test/inject", {"event": ev},
+            r = proxy_post("daemon", _daemon_port(), "/test/inject", {"event": ev},
                            token=read_const(TOKEN_PATH), timeout=8)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False, "error": "daemon 未响应"})
         # ---- 框架管理（多协议后端）----
@@ -2360,28 +2365,28 @@ class UiHandler(BaseHTTPRequestHandler):
             return self._reply(200, {"ok": True, "backend": pb, "notes": notes})
         # ---- 群管模块（daemon ctl 转发；机器人需为目标群管理员）----
         if u.path == "/api/gadmin-save":
-            r = proxy_post("127.0.0.1", _daemon_port(), "/group-admin/save",
+            r = proxy_post("daemon", _daemon_port(), "/group-admin/save",
                            body, read_const(TOKEN_PATH), timeout=20)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/notice-send":
-            r = proxy_post("127.0.0.1", _daemon_port(), "/notice-send",
+            r = proxy_post("daemon", _daemon_port(), "/notice-send",
                            body, read_const(TOKEN_PATH), timeout=20)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/gadmin-chat":
             # 自然语言群管开关设置（daemon /gadmin-chat）
-            r = proxy_post("127.0.0.1", _daemon_port(), "/gadmin-chat",
+            r = proxy_post("daemon", _daemon_port(), "/gadmin-chat",
                            body, read_const(TOKEN_PATH), timeout=15)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/notice-get":
-            r = proxy_post("127.0.0.1", _daemon_port(), "/notice-get",
+            r = proxy_post("daemon", _daemon_port(), "/notice-get",
                            body, read_const(TOKEN_PATH), timeout=20)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/whole-ban":
-            r = proxy_post("127.0.0.1", _daemon_port(), "/whole-ban",
+            r = proxy_post("daemon", _daemon_port(), "/whole-ban",
                            body, read_const(TOKEN_PATH), timeout=20)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         if u.path == "/api/member-ban":
-            r = proxy_post("127.0.0.1", _daemon_port(), "/member-ban",
+            r = proxy_post("daemon", _daemon_port(), "/member-ban",
                            body, read_const(TOKEN_PATH), timeout=20)
             return self._reply(200, r if isinstance(r, dict) else {"ok": False})
         # ---- MCP 服务桥（内置；来源=ZCode 已装服务 + 自定义 http）----
@@ -2659,7 +2664,7 @@ class UiHandler(BaseHTTPRequestHandler):
             import zipfile
             # 模型调用健康度快照（agent /admin/status 的 health）一并带走：
             # 排查「收到消息却不回」时先看机器人在不在抱怨调不到模型
-            _mh = proxy_get("127.0.0.1", _agent_port(), "/admin/status",
+            _mh = proxy_get("agent", _agent_port(), "/admin/status",
                             read_const(TOKEN_PATH), timeout=4)
             _mh = _mh.get("health") if isinstance(_mh, dict) else None
             ddir = pathlib.Path(C.DATA_DIR)
@@ -2714,7 +2719,7 @@ class UiHandler(BaseHTTPRequestHandler):
             return self._reply(200, {"ok": True, "path": str(out)})
         if u.path == "/api/devctrl-code":
             # 刷新 = 让 agent 立刻作废旧码并换新（代理请求）
-            r = proxy_get("127.0.0.1", _agent_port(), "/admin/devctrl-code?refresh=1",
+            r = proxy_get("agent", _agent_port(), "/admin/devctrl-code?refresh=1",
                           read_const(TOKEN_PATH))
             if not r.get("ok"):
                 return self._reply(200, {"ok": False, "code": "", "expires_in": 0,
@@ -3789,8 +3794,12 @@ class UiHandler(BaseHTTPRequestHandler):
                     return self._reply(200, {"ok": True, "started": False,
                                              "note": "启动任务已在进行中，见状态页启动日志"})
             cfg = C.load_app_config()
-            if (S.port_open(S.protocol_ws_port(cfg)) and S.port_open(cfg["daemon_port"])
-                    and S.port_open(cfg["agent_admin_port"])):
+            components = S.worker_components(cfg)
+            errors = S.startup_port_errors(cfg, components)
+            if errors:
+                return self._reply(409, {"ok": False, "error": "；".join(message for _, message in errors)})
+            daemon = proxy_get("daemon", _daemon_port(), "/status", read_const(TOKEN_PATH))
+            if daemon.get("ws_connected") and all(S.service_pid(kind, cfg) for kind in components):
                 return self._reply(200, {"ok": True, "started": False,
                                          "note": "机器人已在运行，无需重复启动"})
             with _boot_lock:
@@ -4558,7 +4567,7 @@ class UiHandler(BaseHTTPRequestHandler):
             if not name or not method:
                 return self._reply(400, {"ok": False, "error": "缺少 name/method"})
             args = body.get("args") if isinstance(body.get("args"), dict) else {}
-            res = proxy_post("127.0.0.1", _agent_port(), "/admin/plugin-call",
+            res = proxy_post("agent", _agent_port(), "/admin/plugin-call",
                              {"name": name, "method": method, "args": args},
                              token=read_const(TOKEN_PATH), timeout=60)
             return self._reply(200, res)
@@ -4976,9 +4985,7 @@ def main():
         srv = UiServer((args.bind, args.port), UiHandler)
     except OSError as e:
         print(json.dumps({"admin_ui_ready": False,
-                          "error": "端口 %d 被占用（多半是旧版本残留进程仍在"
-                                   "运行）：%r。请在任务管理器结束所有 "
-                                   "ZCodeQQBot.exe 后重开。" % (args.port, e)},
+                          "error": "管理台端口 %d 无法绑定：%s" % (args.port, e)},
                          ensure_ascii=False), flush=True)
         sys.exit(1)
     ui_token()  # 启动即生成令牌文件（不等首个请求；配合 qq_app 的 ensure_ui_token）

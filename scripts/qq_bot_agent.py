@@ -47,6 +47,7 @@ import qq_common as C
 import qq_evolved
 import qq_memory
 import qq_scheduler
+from qq_services import service_probe
 import qq_tools
 import qq_tools_builtin
 
@@ -10292,6 +10293,9 @@ class AdminHandler(BaseHTTPRequestHandler):
             return 200, {"ok": False, "error": repr(_qe)[:200]}
 
     def do_GET(self):
+        probe = service_probe(self.path, "agent")
+        if probe is not None:
+            return self._reply(200, probe)
         if not self._authed():
             return self._reply(401, {"ok": False, "error": "unauthorized"})
         u = urllib.parse.urlsplit(self.path)

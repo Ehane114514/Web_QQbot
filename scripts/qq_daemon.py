@@ -39,6 +39,7 @@ import uuid
 from collections import defaultdict, deque
 
 from qq_common import econ_active, load_app_config
+from qq_services import service_probe
 
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
     os.path.expanduser("~"), ".agy-qq-bot")
@@ -573,7 +574,7 @@ class WSClient:
                         continue
             except (ConnectionError, OSError, ValueError, ssl.SSLError) as e:
                 self.connected = False
-                self.on_status("disconnected", str(e))
+                self.on_status("disconnected", e)
                 if self._stop.is_set():
                     break
                 out("AGENT_LOG {\"msg\": \"ws_disconnected\", \"detail\": %s}" % json.dumps(str(e), ensure_ascii=False))
@@ -897,6 +898,8 @@ class Daemon:
         self._observe = []       # 观察队列（全量消息环形；/observe 端点按 seq 增量拉）
         self._obs_seq = 0
         self.login = {"user_id": None, "nickname": ""}
+        self.ws_error = None
+        self.ws_has_logged_in = False
         self.onebot_capabilities = {}
         self._wl_cache = None
         self._wl_sig = object()  # 首次必加载（与 None/任何 sig 不等）
@@ -1010,11 +1013,21 @@ class Daemon:
     def _on_ws_status(self, st, detail):
         out("AGENT_LOG {\"msg\": \"ws_%s\", \"detail\": %s}" % (st, json.dumps(str(detail), ensure_ascii=False)))
         if st == "connected":
+            self.ws_error = None
             self.ws_last_ok = time.time()  # 新连接先记活，探活随后接管
             threading.Thread(target=self._query_login, daemon=True).start()
             threading.Thread(target=self._query_capabilities, args=(self.ws.sock,), daemon=True).start()
         elif st == "disconnected":
+            if str(detail) in ("WS 握手被拒绝: 401", "WS 握手被拒绝: 403"):
+                error = "authentication"
+            elif str(detail).startswith("WS 握手"):
+                error = "handshake"
+            elif isinstance(detail, ConnectionRefusedError):
+                error = "refused"
+            else:
+                error = "connection"
             with self.lock:
+                self.ws_error = error
                 self.login = {"user_id": None, "nickname": ""}
                 self.onebot_capabilities = {}
 
@@ -1060,6 +1073,7 @@ class Daemon:
                     if not self.ws.connected or self.ws.sock is not connection:
                         return
                     self.login = {"user_id": data.get("user_id"), "nickname": data.get("nickname", "")}
+                    self.ws_has_logged_in = True
                 out("AGENT_LOG {\"msg\": \"login\", \"nickname\": %s, \"user_id\": %s}"
                     % (json.dumps(self.login["nickname"], ensure_ascii=False), self.login["user_id"]))
                 self._auto_status("online")
@@ -3296,6 +3310,8 @@ class Daemon:
             "uptime": now_ts() - self.start_time,
             "ws_url": self.ws.url,
             "ws_connected": self.ws.connected,
+            "ws_error": self.ws_error,
+            "ws_has_logged_in": self.ws_has_logged_in,
             "ws_last_ok": last_ok,
             # 动作通道探活：120s 内无成功响应 = 半死（探活独立于消息流量）
             "ws_alive": bool(last_ok) and (now_ts() - last_ok) < 120,
@@ -3902,6 +3918,9 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
         return 200, {"ok": True, "seq": cur_seq, "items": items[:400]}
 
     def do_GET(self):
+        probe = service_probe(self.path, "daemon")
+        if probe is not None:
+            return self._reply(200, probe)
         if not self._check_token():
             return self._reply(401, {"ok": False, "error": "token 校验失败"})
         u = urllib.parse.urlsplit(self.path)
