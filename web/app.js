@@ -16,7 +16,7 @@ const TITLES = {
   runlog: "运行日志",
   models: "模型管理",
   persona: "人设与风格",
-  groups: "群消息",
+  groups: "群聊触发规则",
   gadmin: "群管理",
   private: "私聊消息",
   memory: "长期记忆",
@@ -684,28 +684,210 @@ async function psDel(name) {
   vPersonas();
 }
 
-/* ---- 群消息 / 私聊消息 / 群管理 ---- */
-async function vGroups() {
-  const [g, names] = await Promise.all([api("/api/groups"), api("/api/group-names").catch(() => ({ names: {} }))]);
-  if (TAB !== "groups") return;
-  const wl = g.groups || g.whitelist || [];
-  const modes = g.modes || {};
-  $("#view").innerHTML = head("配置允许机器人响应的群聊白名单与接话策略") +
-    `<div class="card">
-      <h3>群白名单（每行一个群号）</h3>
-      <textarea id="grp-wl">${esc(wl.join("\n"))}</textarea>
-      <div class="row" style="margin-top:10px">
-        <button class="act" onclick="saveGroups()">保存白名单</button>
+/* ---- 群聊触发规则 / 私聊消息 / 群管理 ---- */
+const GROUP_REPLY_MODES = {
+  standard: ["标准", "@机器人或引用回复机器人"],
+  keyword: ["关键词", "标准触发，加上消息包含关键词"],
+  chat: ["闲聊", "关键词触发，加上按概率参与群聊"],
+};
+const GROUP_REPLY_FIELDS = ["reply_mode", "keywords", "chat_probability", "chat_min_interval_sec"];
+
+function groupReplyForm(id, config, saveLabel, canInherit = false) {
+  const options = Object.entries(GROUP_REPLY_MODES).map(([mode, [label]]) =>
+    `<option value="${mode}" ${mode === config.reply_mode ? "selected" : ""}>${label}</option>`).join("");
+  const probability = Number((Number(config.chat_probability ?? 0.15) * 100).toFixed(10));
+  const keywords = Array.isArray(config.keywords) ? config.keywords.join("\n") : "";
+  return `<form id="${id}-form">
+    <div class="row" style="margin-top:10px">
+      <label for="${id}-mode">触发模式</label>
+      <select id="${id}-mode" name="reply_mode" aria-describedby="${id}-hint" ${config.paused ? "disabled" : ""}>${options}</select>
+      <span class="k" id="${id}-hint"></span>
+    </div>
+    <div id="${id}-keyword-fields" style="margin-top:10px">
+      <label for="${id}-keywords">关键词（每行一个，最多 50 个）</label>
+      <textarea id="${id}-keywords" name="keywords" rows="3">${esc(keywords)}</textarea>
+    </div>
+    <div id="${id}-chat-fields" style="margin-top:10px">
+      <div class="row">
+        <label for="${id}-probability">闲聊触发概率（%）</label>
+        <input id="${id}-probability" name="chat_probability" type="number" min="0" max="100" step="any" value="${esc(probability)}" style="width:95px" />
+        <label for="${id}-interval">最短闲聊间隔（秒）</label>
+        <input id="${id}-interval" name="chat_min_interval_sec" type="number" min="0" max="3600" step="1" value="${esc(config.chat_min_interval_sec ?? 45)}" style="width:95px" />
       </div>
-      <div class="k" style="margin-top:8px">已探测群名：${esc(Object.entries(names.names || {}).slice(0, 12).map(([k, v]) => `${v}(${k})`).join("、") || "暂无")}</div>
-      <pre class="logbox" style="margin-top:10px;max-height:220px">${esc(JSON.stringify(modes, null, 2))}</pre>
-    </div>`;
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="act" type="submit">${saveLabel}</button>
+      ${canInherit ? '<button class="act ghost" type="button" id="grp-inherit">恢复跟随全局</button>' : ""}
+    </div>
+  </form>`;
 }
 
-async function saveGroups() {
-  const groups = $("#grp-wl").value.split(/[\s,，]+/).map((x) => x.trim()).filter((x) => /^\d+$/.test(x));
-  await apiPost("/api/groups", { groups }, `已保存 ${groups.length} 个群`);
-  vGroups();
+function bindGroupReplyForm(id, save) {
+  const form = $(`#${id}-form`);
+  const fields = form.elements;
+  const mode = fields.namedItem("reply_mode");
+  const keywords = fields.namedItem("keywords");
+  const probability = fields.namedItem("chat_probability");
+  const interval = fields.namedItem("chat_min_interval_sec");
+  const submit = form.querySelector('[type="submit"]');
+  const values = () => ({
+    reply_mode: mode.value,
+    keywords: keywords.value.split("\n").map((word) => word.trim()).filter(Boolean),
+    chat_probability: probability.valueAsNumber / 100,
+    chat_min_interval_sec: interval.valueAsNumber,
+  });
+  const changed = (current, initial) => GROUP_REPLY_FIELDS.filter((key) =>
+    JSON.stringify(current[key]) !== JSON.stringify(initial[key]));
+  let baseline = values();
+  const sync = () => {
+    const canUseKeywords = mode.value !== "standard";
+    const canUseChat = mode.value === "chat";
+    $(`#${id}-hint`).textContent = GROUP_REPLY_MODES[mode.value][1];
+    $(`#${id}-keyword-fields`).hidden = keywords.disabled = !canUseKeywords;
+    $(`#${id}-chat-fields`).hidden = probability.disabled = interval.disabled = !canUseChat;
+    probability.required = interval.required = canUseChat;
+  };
+  mode.onchange = sync;
+  sync();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const config = values();
+    const patch = Object.fromEntries(changed(config, baseline)
+      .filter((key) => !fields.namedItem(key).disabled)
+      .map((key) => [key, config[key]]));
+    if (!Object.keys(patch).length) return toast("没有需要保存的更改");
+    if (patch.keywords?.length > 50) return toast("最多填写 50 个关键词", false);
+    if (id === "grp-default" && patch.keywords?.some((word) => Array.from(word).length > 30)) {
+      return toast("全局关键词每个最多 30 个字符", false);
+    }
+    submit.disabled = true;
+    try {
+      if (await save(patch)) Object.assign(baseline, patch);
+    } catch (e) {
+      toast(`保存失败：${e.message}`, false);
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  return { hasChanges: () => submit.disabled || changed(values(), baseline).length > 0 };
+}
+
+async function vGroups() {
+  const [g, defaults, rules] = await Promise.all([
+    api("/api/groups"), api("/api/reply-config"), api("/api/group-modes"),
+  ]);
+  if (TAB !== "groups") return;
+  const modes = rules.modes || {};
+  let whitelist = g.groups || [];
+  let names = {};
+  $("#view").innerHTML = head("为允许响应的群设置默认触发方式，也可以按群单独配置。") +
+    `<div class="card">
+      <h3>全局默认规则</h3>
+      ${defaults.ok ? groupReplyForm("grp-default", defaults, "保存全局规则") : `<div class="k">${esc(defaults.error || "无法加载全局规则")}</div>`}
+    </div>
+    <div class="card">
+      <h3>单群规则</h3>
+      ${defaults.ok && rules.ok ? `<form id="grp-select-form" class="row">
+        <label for="grp-id">群号</label>
+        <input id="grp-id" type="text" inputmode="numeric" pattern="[0-9]{1,12}" maxlength="12" required list="grp-known" placeholder="输入群号或从列表选择" />
+        <datalist id="grp-known"></datalist>
+        <button class="act ghost" type="submit">查看规则</button>
+      </form><div id="grp-selected"></div>` : `<div class="k">${esc(rules.error || "无法加载单群规则")}</div>`}
+    </div>
+    <div class="card">
+      <h3><label for="grp-wl">群白名单（每行一个群号）</label></h3>
+      ${g.ok ? `<textarea id="grp-wl">${esc(whitelist.join("\n"))}</textarea>
+      <div class="row" style="margin-top:10px">
+        <button class="act" id="grp-save-wl" type="button">保存白名单</button>
+      </div>` : `<div class="k">${esc(g.error || "无法加载白名单")}</div>`}
+    </div>`;
+
+  const picker = $("#grp-select-form");
+  const known = $("#grp-known");
+  const selected = $("#grp-selected");
+  const updateKnown = () => {
+    if (!known) return;
+    const ids = new Set([...Object.keys(modes), ...whitelist, ...Object.keys(names)]);
+    known.innerHTML = Array.from(ids, (gid) => {
+      const overridden = GROUP_REPLY_FIELDS.some((key) => Object.hasOwn(modes[gid] || {}, key));
+      const label = [names[gid], overridden ? "已设单群规则" : ""].filter(Boolean).join(" · ");
+      return `<option value="${esc(gid)}" label="${esc(label)}"></option>`;
+    }).join("");
+  };
+  updateKnown();
+  api("/api/group-names").then((r) => {
+    names = r.names || {};
+    if (known?.isConnected) updateKnown();
+  }).catch(() => {});
+
+  let activeGroup;
+  let groupForm;
+  let savingGroup = false;
+  const renderGroup = (gid) => {
+    activeGroup = gid;
+    const override = modes[gid] || {};
+    const hasOverride = GROUP_REPLY_FIELDS.some((key) => Object.hasOwn(override, key));
+    const status = hasOverride ? "已设置单群规则，未覆盖的字段沿用全局默认" : "跟随全局默认";
+    selected.innerHTML = `<div class="k" style="margin-top:10px">群 ${esc(gid)} · ${status}${override.paused ? " · 已暂停回应" : ""}</div>` +
+      groupReplyForm("grp-rule", { ...defaults, ...override }, "保存单群规则", hasOverride);
+
+    const saveGroup = async (patch, message) => {
+      if (savingGroup) return false;
+      savingGroup = selected.inert = true;
+      try {
+        const r = await apiPost("/api/group-modes", { chat_id: gid, override: patch, preserve_paused: true }, message);
+        if (!r.ok) return false;
+        modes[gid] = r.saved || {};
+        if (Object.keys(modes[gid]).length === 0) delete modes[gid];
+        updateKnown();
+        if (selected.isConnected && activeGroup === gid) renderGroup(gid);
+        return true;
+      } finally {
+        savingGroup = selected.inert = false;
+      }
+    };
+    groupForm = bindGroupReplyForm("grp-rule", (patch) => saveGroup(patch, "已保存单群规则"));
+    const inherit = $("#grp-inherit");
+    if (inherit) inherit.onclick = async () => {
+      inherit.disabled = true;
+      try {
+        await saveGroup({ inherit_reply: true }, "已恢复跟随全局");
+      } catch (e) {
+        toast(`保存失败：${e.message}`, false);
+      } finally {
+        inherit.disabled = false;
+      }
+    };
+  };
+  if (picker) picker.onsubmit = (event) => {
+    event.preventDefault();
+    if (savingGroup) return;
+    renderGroup($("#grp-id").value.trim());
+  };
+  if (defaults.ok) bindGroupReplyForm("grp-default", async (patch) => {
+    const r = await apiPost("/api/reply-config", patch, "已保存全局规则");
+    if (!r.ok) return false;
+    Object.assign(defaults, patch);
+    if (selected?.isConnected && activeGroup && !savingGroup && !groupForm.hasChanges()) renderGroup(activeGroup);
+    return true;
+  });
+  const saveWhitelist = $("#grp-save-wl");
+  if (saveWhitelist) saveWhitelist.onclick = async () => {
+    const groups = $("#grp-wl").value.split(/[\s,，]+/).filter((gid) => /^\d+$/.test(gid));
+    saveWhitelist.disabled = true;
+    try {
+      const r = await apiPost("/api/groups", { groups }, `已保存 ${groups.length} 个群`);
+      if (r.ok) {
+        whitelist = groups;
+        updateKnown();
+      }
+    } catch (e) {
+      toast(`保存失败：${e.message}`, false);
+    } finally {
+      saveWhitelist.disabled = false;
+    }
+  };
 }
 
 async function vGroupAdmin() {

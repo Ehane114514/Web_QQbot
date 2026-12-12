@@ -3012,6 +3012,17 @@ class UiHandler(BaseHTTPRequestHandler):
                 return self._reply(400, {"ok": False, "error": "override 必须是对象或 null"})
             # 字段级 merge：前端可只传改动的字段，未传字段保留该群已保存的覆盖
             clean = dict(data.get(gid, {})) if isinstance(data.get(gid), dict) else {}
+            if body.get("preserve_paused") and clean.get("paused") and "reply_mode" in ov:
+                return self._reply(409, {"ok": False, "error": "该群已暂停回应，请刷新页面后再编辑"})
+            inherit_reply = ov.get("inherit_reply", False)
+            if not isinstance(inherit_reply, bool):
+                return self._reply(400, {"ok": False, "error": "inherit_reply 必须是布尔值"})
+            if inherit_reply:
+                reply_fields = ("reply_mode", "keywords", "chat_probability", "chat_min_interval_sec")
+                if any(key in ov for key in reply_fields):
+                    return self._reply(400, {"ok": False, "error": "跟随全局时不能同时设置触发规则"})
+                for key in reply_fields:
+                    clean.pop(key, None)
             if "reply_mode" in ov:
                 if ov["reply_mode"] not in ("standard", "keyword", "chat"):
                     return self._reply(400, {"ok": False, "error": "reply_mode 非法"})
